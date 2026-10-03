@@ -1,6 +1,7 @@
 //! Blocklist: loads a set of domains from files for queries to match against.
 
 use std::collections::HashSet;
+use std::io::Read;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 
@@ -18,10 +19,39 @@ pub enum BlocklistError {
     /// configuration lists no files). Treated as a load failure: counting 0 entries as
     /// success would make the weekly summary claim "protection was continuous" while
     /// nothing was being blocked.
-    #[error(
-        "the blocklist is empty ({0} files, 0 domains in total), which is the same as no protection"
-    )]
+    #[error("the blocklist files hold no domains ({0} files)")]
     Empty(usize),
+    #[error(
+        "blocklist {path} is larger than {} MB, which no real list comes close to",
+        MAX_LIST_BYTES / (1024 * 1024)
+    )]
+    TooLarge { path: std::path::PathBuf },
+}
+
+/// The most one list file may hold. The lists in use are under 20 MB each; this keeps
+/// a damaged or hostile download from exhausting memory.
+/// What breaks if you change it: it must equal `MAX_BYTES` in `deploy/update-blocklists.sh`
+/// (a test compares them), or the updater accepts a file the service then refuses.
+const MAX_LIST_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Reads one list file, refusing anything over [`MAX_LIST_BYTES`] without reading the rest.
+fn read_list(path: &Path) -> Result<String, BlocklistError> {
+    let read_error = |source| BlocklistError::Read {
+        path: path.to_path_buf(),
+        source,
+    };
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .map_err(read_error)?
+        .take(MAX_LIST_BYTES + 1)
+        .read_to_string(&mut text)
+        .map_err(read_error)?;
+    if text.len() as u64 > MAX_LIST_BYTES {
+        return Err(BlocklistError::TooLarge {
+            path: path.to_path_buf(),
+        });
+    }
+    Ok(text)
 }
 
 /// The result of a list lookup.
@@ -98,48 +128,57 @@ impl Blocklist {
 
     /// Reads every source file and swaps the whole set in at once.
     ///
-    /// If any file in `required` cannot be read, or they yield 0 domains between them, the
-    /// entire batch is abandoned and the existing list stays in place. `optional` holds
-    /// files whose absence is normal — for instance the one that only exists once
-    /// `phylode block` has been used.
+    /// If any file in `required` cannot be read, if they yield 0 domains between them, or if
+    /// an `optional` file exists but cannot be read, the load fails: a list already loaded
+    /// stays in place whole, and with none loaded yet the files that did read are used.
+    /// `optional` holds files whose absence is normal — for instance the one that only
+    /// exists once `phylode block` has been used.
     ///
-    /// What breaks if you change it: a failure must never clear the existing list — that
-    /// would escalate "the update failed" into "nothing is blocked".
+    /// What breaks if you change it: a failure must never clear or shrink the existing list —
+    /// that would escalate "the update failed" into "less is blocked". And with nothing loaded
+    /// yet, discarding the files that read means one missing download leaves the whole network
+    /// unfiltered from startup.
     pub fn load_all(
         &self,
         required: &[impl AsRef<Path>],
         optional: &[impl AsRef<Path>],
     ) -> Result<usize, BlocklistError> {
         let mut domains = HashSet::new();
+        let mut failure = None;
 
         for path in required {
-            let path = path.as_ref();
-            let text = std::fs::read_to_string(path).map_err(|source| BlocklistError::Read {
-                path: path.to_path_buf(),
-                source,
-            })?;
-            parse_into(&text, &mut domains);
+            match read_list(path.as_ref()) {
+                Ok(text) => parse_into(&text, &mut domains),
+                Err(error) => {
+                    failure.get_or_insert(error);
+                }
+            }
         }
-        if domains.is_empty() {
+        if domains.is_empty() && failure.is_none() {
             return Err(BlocklistError::Empty(required.len()));
         }
 
         for path in optional {
-            let path = path.as_ref();
-            match std::fs::read_to_string(path) {
+            match read_list(path.as_ref()) {
                 Ok(text) => parse_into(&text, &mut domains),
                 // Not created yet simply means nothing has been blocked by hand; not an error.
-                Err(source) if source.kind() == std::io::ErrorKind::NotFound => {}
-                Err(source) => {
-                    return Err(BlocklistError::Read {
-                        path: path.to_path_buf(),
-                        source,
-                    });
+                Err(BlocklistError::Read { source, .. })
+                    if source.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    failure.get_or_insert(error);
                 }
             }
         }
 
-        Ok(self.install(domains))
+        match failure {
+            None => Ok(self.install(domains)),
+            Some(error) => {
+                if self.snapshot().is_none() && !domains.is_empty() {
+                    self.install(domains);
+                }
+                Err(error)
+            }
+        }
     }
 
     /// Swaps in a list from contents already in hand. Used by the tests and the blocklist
@@ -182,7 +221,8 @@ fn parse_into(text: &str, out: &mut HashSet<String>) {
 
         for candidate in candidates {
             let domain = candidate.trim_end_matches('.').to_ascii_lowercase();
-            if is_plausible_domain(&domain) {
+            // Also drops local entries common in hosts files, such as `localhost`.
+            if super::is_list_domain(&domain) {
                 out.insert(domain);
             }
         }
@@ -193,23 +233,10 @@ fn is_ip_literal(field: &str) -> bool {
     field.parse::<std::net::IpAddr>().is_ok()
 }
 
-/// Rejects local entries common in hosts files, such as `localhost`, along with anything
-/// that does not look like a domain.
-fn is_plausible_domain(domain: &str) -> bool {
-    if domain.is_empty() || domain.len() > 253 || !domain.contains('.') {
-        return false;
-    }
-    domain
-        .split('.')
-        .all(|label| !label.is_empty() && label.len() <= 63)
-        && domain
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_')
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     fn set(domains: &[&str]) -> DomainSet {
         DomainSet {
@@ -284,6 +311,97 @@ mod tests {
             "an empty update must not replace the list that was already loaded"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Should change: with no list loaded yet (the service has just started), a file that
+    /// cannot be read no longer leaves the network with no blocking at all — the files that
+    /// did read are used, and the failure is still reported.
+    /// Should not change: once a list is loaded, a failed update keeps that list whole.
+    #[test]
+    fn at_startup_the_lists_that_read_are_used_even_if_one_does_not() {
+        let dir = std::env::temp_dir().join(format!("phylode-bl-part-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tier = dir.join("tier.txt");
+        let threats = dir.join("threats.txt");
+        let missing = dir.join("not-downloaded-yet.txt");
+        let unreadable = dir.join("block.txt");
+        std::fs::write(&tier, "ads.example.com\n").unwrap();
+        std::fs::write(&threats, "phish.example.net\n").unwrap();
+        std::fs::write(&unreadable, "mine.example.org\n").unwrap();
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let fresh = Blocklist::new();
+        assert!(fresh.load_all(&[&tier, &missing], &[] as &[&Path]).is_err());
+        assert_eq!(fresh.lookup("ads.example.com"), Verdict::Blocked);
+
+        let fresh = Blocklist::new();
+        assert!(fresh.load_all(&[&tier], &[&unreadable]).is_err());
+        assert_eq!(fresh.lookup("ads.example.com"), Verdict::Blocked);
+
+        let running = Blocklist::new();
+        running
+            .load_all(&[&tier, &threats], &[] as &[&Path])
+            .unwrap();
+        assert!(
+            running
+                .load_all(&[&tier, &missing], &[] as &[&Path])
+                .is_err()
+        );
+        assert_eq!(
+            running.lookup("phish.example.net"),
+            Verdict::Blocked,
+            "an update missing a file must not shrink the list already loaded"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Should change: a list file over the size limit is refused without being read whole.
+    /// Should not change: the list already loaded keeps blocking, and a file at the limit
+    /// is not refused for its size.
+    #[test]
+    fn an_oversized_list_is_refused_and_the_existing_one_stays() {
+        let dir = std::env::temp_dir().join(format!("phylode-bl-big-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let full = dir.join("full.txt");
+        let at_limit = dir.join("at-limit.txt");
+        let oversized = dir.join("oversized.txt");
+        std::fs::write(&full, "ads.example.com\n").unwrap();
+        // Sparse files of zero bytes: no disk space used, and no domains in them.
+        std::fs::File::create(&at_limit)
+            .unwrap()
+            .set_len(MAX_LIST_BYTES)
+            .unwrap();
+        std::fs::File::create(&oversized)
+            .unwrap()
+            .set_len(MAX_LIST_BYTES + 1)
+            .unwrap();
+        let none: &[&Path] = &[];
+
+        let list = Blocklist::new();
+        assert_eq!(list.load_all(&[&full], none).unwrap(), 1);
+        assert!(matches!(
+            list.load_all(&[&full], &[&oversized]),
+            Err(BlocklistError::TooLarge { .. })
+        ));
+        assert!(matches!(
+            list.load_all(&[&oversized], none),
+            Err(BlocklistError::TooLarge { .. })
+        ));
+        assert_eq!(list.lookup("ads.example.com"), Verdict::Blocked);
+        assert_eq!(list.load_all(&[&full], &[&at_limit]).unwrap(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Should not change: the updater and the service agree on the largest list file, or the
+    /// updater installs files the service then refuses to load.
+    #[test]
+    fn the_updater_uses_the_same_size_limit() {
+        let script = include_str!("../../deploy/update-blocklists.sh");
+        let limit = script
+            .lines()
+            .find_map(|line| line.strip_prefix("MAX_BYTES="))
+            .expect("the updater sets MAX_BYTES");
+        assert_eq!(limit.parse::<u64>().unwrap(), MAX_LIST_BYTES);
     }
 
     #[test]

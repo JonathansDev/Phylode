@@ -44,7 +44,7 @@ Usage:
   phylode report [days]          weekly summary (7 days by default)
   phylode diagnostics            a report to paste into a bug report; holds no domains,
                                  addresses or names
-  phylode [--config <file>]      run the gatekeeper in the foreground
+  phylode [--config <file>]      run Phylode in the foreground
 
 allow and block each undo the other, taking effect within seconds.";
 
@@ -132,7 +132,10 @@ impl Command {
                 domain: (*domain).to_string(),
             }),
             ["allow" | "block"] => Err(format!("Which domain?\n\n{USAGE}")),
-            other => Err(format!("Unrecognized arguments {other:?}\n\n{USAGE}")),
+            other => Err(format!(
+                "Unknown command: phylode {}\n\n{USAGE}",
+                other.join(" ")
+            )),
         }
     }
 
@@ -295,7 +298,17 @@ fn status(config_path: &Path) -> ExitCode {
             "  {} domains will be blocked in total",
             blocklist.loaded_len().unwrap_or(0)
         ),
-        Err(error) => println!("  ⚠️ {error} — nothing is being blocked right now"),
+        Err(error) => match blocklist.loaded_len() {
+            Some(loaded) => println!(
+                "  Warning: {error}. The service keeps any list it loaded before; if it \
+                 restarted now it would start with only the lists that read ({})",
+                plural(loaded, "domain", "domains")
+            ),
+            None => println!(
+                "  Warning: {error}. The service keeps any list it loaded before, but would \
+                 start with none if it restarted now"
+            ),
+        },
     }
     match config.user_blocklist() {
         Some(path) => println!(
@@ -314,7 +327,7 @@ fn status(config_path: &Path) -> ExitCode {
                     path.display(),
                     plural(allowlist.user_len(), "entry", "entries")
                 ),
-                Err(error) => println!("Your own allowlist: ⚠️ {error}"),
+                Err(error) => println!("Your own allowlist: not loaded ({error})"),
             }
         }
         None => println!("Your own allowlist: no allowlist set in the configuration"),
@@ -324,9 +337,9 @@ fn status(config_path: &Path) -> ExitCode {
         Allowlist::hard_rules().join(", ")
     );
     match config.internal_domains() {
-        [] => println!("Rebinding defence: on, with no exempt domains"),
+        [] => println!("Rebinding defense: on, with no exempt domains"),
         domains => println!(
-            "Rebinding defence: on; these domains are exempt (may point inward): {}",
+            "Rebinding defense: on; these domains are exempt (may point inward): {}",
             domains.join(", ")
         ),
     }
@@ -388,7 +401,7 @@ fn age_mark(path: &Path) -> String {
         Some(1) => " (updated 1 day ago)".to_string(),
         Some(days @ 2..=3) => format!(" (updated {days} days ago)"),
         Some(days) => {
-            format!(" (⚠️ not updated for {days} days; the daily schedule may be broken)")
+            format!(" (warning: not updated for {days} days; the daily schedule may be broken)")
         }
     }
 }
@@ -786,12 +799,28 @@ async fn reload_blocklist(blocklist: &Blocklist, config: &Config, journal: Optio
                 );
             }
         }
-        Err(error) => {
-            eprintln!("Blocklist failed to load; allowing everything for now: {error}");
-            if let Some(journal) = journal.as_ref() {
-                journal.event(EventKind::BlocklistFailed, error.to_string());
+        // A failed load leaves any list loaded before in place, or at startup uses the files
+        // that did read, so whether the network is unprotected depends on whether anything is
+        // loaded now; the journal has to tell them apart or the weekly summary reports a gap
+        // that did not happen.
+        Err(error) => match blocklist.loaded_len() {
+            Some(loaded) => {
+                eprintln!(
+                    "Not every blocklist could be used: {error}. Still blocking with the lists \
+                     already loaded ({}).",
+                    plural(loaded, "domain", "domains")
+                );
+                if let Some(journal) = journal.as_ref() {
+                    journal.event(EventKind::BlocklistKept, error.to_string());
+                }
             }
-        }
+            None => {
+                eprintln!("Blocklist failed to load; allowing everything for now: {error}");
+                if let Some(journal) = journal.as_ref() {
+                    journal.event(EventKind::BlocklistFailed, error.to_string());
+                }
+            }
+        },
     })
     .await;
 }

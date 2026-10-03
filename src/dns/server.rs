@@ -11,14 +11,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use hickory_proto::op::{MessageType, OpCode, ResponseCode};
+use hickory_proto::op::{Edns, MessageType, OpCode, ResponseCode};
 use hickory_proto::rr::rdata::{HINFO, SOA};
 use hickory_proto::rr::{DNSClass, Name as WireName, RData, Record, RecordType as WireRecordType};
-use hickory_server::Server;
 use hickory_server::net::NetError;
 use hickory_server::net::runtime::iocompat::AsyncIoTokioAsStd;
-use hickory_server::net::runtime::{Time, TokioTime};
+use hickory_server::net::runtime::{Time, TokioRuntimeProvider, TokioTime};
 use hickory_server::net::tcp::TcpStream;
+use hickory_server::net::udp::UdpStream;
 use hickory_server::net::xfer::Protocol;
 use hickory_server::server::{
     Request, RequestHandler, ResponseHandle, ResponseHandler, ResponseInfo, TimeoutStream,
@@ -26,6 +26,7 @@ use hickory_server::server::{
 use hickory_server::zone_handler::MessageResponseBuilder;
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::task::JoinSet;
 
 use super::launchd::{self, LaunchdError};
 use super::{Name, Query, RecordType, Responder, Response};
@@ -176,21 +177,69 @@ impl Listener {
 
 /// Starts serving until the process ends. Privileges should already have been dropped.
 ///
-/// UDP is handed to the library; TCP is accepted here, because the library's TCP path has no
-/// total connection cap.
+/// Both UDP and TCP are received here rather than by the library: its UDP loop answers a
+/// datagram it cannot parse before any admission check, and its TCP path has no total
+/// connection cap. Returns only when a UDP socket stops, so the supervisor restarts the service.
 pub async fn serve<R: Responder>(listener: Listener, responder: Arc<R>) -> Result<(), NetError> {
-    let tcp_handler = Arc::new(Handler {
-        responder: Arc::clone(&responder),
-    });
+    let handler = Arc::new(Handler { responder });
     let slots = TcpSlots::new(MAX_TCP_CONNECTIONS, MAX_TCP_PER_SOURCE);
     for tcp in listener.tcp {
-        tokio::spawn(serve_tcp(tcp, Arc::clone(&tcp_handler), Arc::clone(&slots)));
+        tokio::spawn(serve_tcp(tcp, Arc::clone(&handler), Arc::clone(&slots)));
     }
-    let mut server = Server::new(Handler { responder });
+    let mut udp = JoinSet::new();
     for socket in listener.udp {
-        server.register_socket(socket);
+        udp.spawn(serve_udp(socket, Arc::clone(&handler)));
     }
-    server.block_until_done().await
+    match udp.join_next().await {
+        Some(Ok(stopped)) => stopped,
+        Some(Err(_)) => Err(NetError::from("the UDP receive task stopped unexpectedly")),
+        None => std::future::pending().await,
+    }
+}
+
+/// The receive loop for one UDP socket. A datagram that parses goes to the handler, which
+/// decides whether its source gets any reply; one that does not parse is dropped unanswered,
+/// as on TCP. Returns only on an error the socket cannot recover from.
+///
+/// What breaks if you change it: handing UDP back to the library's loop makes every malformed
+/// datagram, from anywhere, get a "format error" reply — usable for reflection.
+async fn serve_udp<R: Responder>(
+    socket: UdpSocket,
+    handler: Arc<Handler<R>>,
+) -> Result<(), NetError> {
+    // Replies go to each datagram's own source; this address is never used.
+    let unused = SocketAddr::from(([127, 255, 255, 254], 0));
+    let (mut datagrams, sender) = UdpStream::<TokioRuntimeProvider>::with_bound(socket, unused);
+    while let Some(datagram) = datagrams.next().await {
+        let message = match datagram {
+            Ok(message) => message,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotConnected | std::io::ErrorKind::ConnectionAborted
+                ) =>
+            {
+                return Err(error.into());
+            }
+            Err(_) => continue,
+        };
+        let (bytes, from) = message.into_parts();
+        // A reply to port 0 or to the unspecified address cannot be delivered.
+        if from.port() == 0 || from.ip().is_unspecified() {
+            continue;
+        }
+        let Ok(request) = Request::from_bytes(bytes, from, Protocol::Udp) else {
+            continue;
+        };
+        let reply_to = ResponseHandle::new(from, sender.with_remote_addr(from), Protocol::Udp);
+        let handler = Arc::clone(&handler);
+        tokio::spawn(async move {
+            handler
+                .handle_request::<_, TokioTime>(&request, reply_to)
+                .await;
+        });
+    }
+    Err(NetError::from("the UDP socket closed"))
 }
 
 /// The accept loop for one TCP listener. It does what the library's own loop does, plus
@@ -213,6 +262,12 @@ async fn serve_tcp<R: Responder>(
                 continue;
             }
         };
+        // A source that is not admitted is disconnected before it can hold a slot; otherwise a
+        // few outside addresses could fill the pool and lock the served devices out of TCP.
+        if !handler.responder.admits(src.ip()) {
+            drop(socket);
+            continue;
+        }
         let Some(slot) = slots.try_take(src.ip()) else {
             drop(socket);
             continue;
@@ -329,44 +384,25 @@ impl<R: Responder> RequestHandler for Handler<R> {
 
 impl<R: Responder> Handler<R> {
     async fn decide(&self, request: &Request) -> Reply {
-        // Only standard queries are handled. Other opcodes get "not implemented", which is the
-        // protocol-correct answer and, unlike REFUSED, does not push the device to another
-        // resolver.
-        if request.metadata.op_code != OpCode::Query
-            || request.metadata.message_type != MessageType::Query
-        {
-            return Reply::Code(ResponseCode::NotImp);
+        // A message that is itself a response is never answered: answering one lets two servers
+        // be set against each other with a single forged packet.
+        if request.metadata.message_type == MessageType::Response {
+            return Reply::Ignore;
         }
-
-        let Ok(info) = request.request_info() else {
-            return Reply::Code(ResponseCode::FormErr);
+        // A reply the server writes by itself still goes through the responder's admission:
+        // sources outside the served networks, or over their rate limit, get nothing at all.
+        let (query, wire_name, wire_type) = match parse(request) {
+            Ok(parsed) => parsed,
+            Err(reply) if self.responder.admits(request.src().ip()) => return reply,
+            Err(_) => return Reply::Ignore,
         };
-        let wire_query = info.query;
-        if wire_query.query_class() != DNSClass::IN {
-            return Reply::Code(ResponseCode::NotImp);
-        }
-
-        let wire_name = WireName::from(wire_query.name().clone());
-        // ANY queries get a synthetic HINFO per RFC 8482 §4.2 and never go upstream: forwarding
-        // them verbatim returns a large response, which is ammunition for reflection
-        // amplification. Not "not implemented" either — like REFUSED, that can send the device
-        // to another resolver.
-        if wire_query.query_type() == WireRecordType::ANY {
-            return Reply::AnyHinfo { name: wire_name };
-        }
-        // Names that do not convert to a valid domain fail here rather than going upstream; see
-        // `Name::from_wire`.
-        let Some(name) = Name::from_wire(&wire_name) else {
-            return Reply::Code(ResponseCode::ServFail);
-        };
-        let query = Query::new(name, RecordType::from_wire(wire_query.query_type()));
 
         match self.responder.respond(&query, request.src().ip()).await {
             Response::Answer(records) => Reply::Answer(records),
             Response::Blocked { ttl } => Reply::Blocked {
                 name: wire_name,
                 ttl,
-                record_type: wire_query.query_type(),
+                record_type: wire_type,
             },
             Response::NotFound { ttl } => Reply::Negative {
                 name: wire_name,
@@ -387,6 +423,42 @@ impl<R: Responder> Handler<R> {
             Response::Ignored => Reply::Ignore,
         }
     }
+}
+
+/// Turns a request into a query for the responder, or into the reply the server gives by
+/// itself when the request is not one the responder handles.
+fn parse(request: &Request) -> Result<(Query, WireName, WireRecordType), Reply> {
+    // Only standard queries are handled. Other opcodes get "not implemented", which is the
+    // protocol-correct answer and, unlike REFUSED, does not push the device to another
+    // resolver.
+    if request.metadata.op_code != OpCode::Query {
+        return Err(Reply::Code(ResponseCode::NotImp));
+    }
+
+    let info = request
+        .request_info()
+        .map_err(|_| Reply::Code(ResponseCode::FormErr))?;
+    let wire_query = info.query;
+    if wire_query.query_class() != DNSClass::IN {
+        return Err(Reply::Code(ResponseCode::NotImp));
+    }
+
+    let wire_name = WireName::from(wire_query.name().clone());
+    let wire_type = wire_query.query_type();
+    // ANY queries get a synthetic HINFO per RFC 8482 §4.2 and never go upstream: forwarding
+    // them verbatim returns a large response, which is ammunition for reflection
+    // amplification. Not "not implemented" either — like REFUSED, that can send the device
+    // to another resolver.
+    if wire_type == WireRecordType::ANY {
+        return Err(Reply::AnyHinfo { name: wire_name });
+    }
+    // Names that do not convert to a valid domain fail here rather than going upstream; see
+    // `Name::from_wire`.
+    let Some(name) = Name::from_wire(&wire_name) else {
+        return Err(Reply::Code(ResponseCode::ServFail));
+    };
+    let query = Query::new(name, RecordType::from_wire(wire_type));
+    Ok((query, wire_name, wire_type))
 }
 
 enum Reply {
@@ -434,12 +506,33 @@ fn blocked_record(name: &WireName, ttl: Duration, record_type: WireRecordType) -
     Some(record)
 }
 
+/// The largest UDP reply sent to a device that says it can take more than 512 bytes: the DNS
+/// Flag Day 2020 recommendation (dnsflagday.net/2020), small enough never to be split into IP
+/// fragments, which some routers drop.
+///
+/// What breaks if you change it: set it higher and some large replies arrive as fragments that
+/// are lost on the way. Leave EDNS out of replies altogether and every answer over 512 bytes is
+/// truncated, sending the device to TCP, where the whole network shares a few connection slots.
+const MAX_UDP_PAYLOAD: u16 = 1232;
+
+/// The EDNS a reply carries when the query had one: the device's own size, within 512 and
+/// [`MAX_UDP_PAYLOAD`] — the same as the library's own server, plus the upper bound.
+fn reply_edns(requested: &Edns) -> Edns {
+    let mut edns = Edns::new();
+    edns.set_max_payload(requested.max_payload().clamp(512, MAX_UDP_PAYLOAD));
+    edns
+}
+
 async fn send<H: ResponseHandler>(
     request: &Request,
     handle: &mut H,
     reply: Reply,
 ) -> Result<ResponseInfo, NetError> {
-    let builder = MessageResponseBuilder::from_message_request(request);
+    let edns = request.edns.as_ref().map(reply_edns);
+    let mut builder = MessageResponseBuilder::from_message_request(request);
+    if let Some(edns) = &edns {
+        builder.edns(edns);
+    }
     let mut metadata = hickory_proto::op::Metadata::response_from_request(&request.metadata);
     metadata.recursion_available = true;
 
@@ -540,6 +633,59 @@ mod tests {
                 ttl: Duration::from_secs(2),
             }
         }
+
+        fn admits(&self, _client: IpAddr) -> bool {
+            true
+        }
+    }
+
+    /// A responder whose answer is 40 addresses — about 670 bytes, past the 512 a reply
+    /// without EDNS may use.
+    struct ManyAddresses;
+
+    impl Responder for ManyAddresses {
+        async fn respond(&self, query: &Query, _client: IpAddr) -> Response {
+            let addresses: Vec<IpAddr> =
+                (1..=40u8).map(|n| IpAddr::from([203, 0, 113, n])).collect();
+            Response::Answer(crate::dns::Records::from_addresses(
+                query.name(),
+                Duration::from_secs(60),
+                &addresses,
+            ))
+        }
+
+        fn admits(&self, _client: IpAddr) -> bool {
+            true
+        }
+    }
+
+    /// A responder that admits a single address, standing in for a network where every other
+    /// source is outside.
+    struct AdmitsOnly(IpAddr);
+
+    impl Responder for AdmitsOnly {
+        async fn respond(&self, _query: &Query, _client: IpAddr) -> Response {
+            Response::NotFound {
+                ttl: Duration::from_secs(2),
+            }
+        }
+
+        fn admits(&self, client: IpAddr) -> bool {
+            client == self.0
+        }
+    }
+
+    /// A responder that admits nobody, standing in for a source outside the served networks.
+    struct AdmitsNobody;
+
+    impl Responder for AdmitsNobody {
+        async fn respond(&self, _query: &Query, _client: IpAddr) -> Response {
+            Response::Ignored
+        }
+
+        fn admits(&self, _client: IpAddr) -> bool {
+            false
+        }
     }
 
     /// A responder that counts how many times it was asked.
@@ -552,6 +698,10 @@ mod tests {
             Response::NotFound {
                 ttl: Duration::from_secs(2),
             }
+        }
+
+        fn admits(&self, _client: IpAddr) -> bool {
+            true
         }
     }
 
@@ -600,8 +750,14 @@ mod tests {
         name: WireName,
         record_type: WireRecordType,
     ) -> Option<Message> {
+        ask_query(conn, WireQuery::query(name, record_type)).await
+    }
+
+    /// Sends `query` over a TCP connection and returns the whole response, or `None` if there
+    /// is none.
+    async fn ask_query(conn: &mut tokio::net::TcpStream, query: WireQuery) -> Option<Message> {
         let mut message = Message::query();
-        message.add_query(WireQuery::query(name, record_type));
+        message.add_query(query);
         let bytes = message.to_vec().unwrap();
         let mut framed = (bytes.len() as u16).to_be_bytes().to_vec();
         framed.extend_from_slice(&bytes);
@@ -714,6 +870,165 @@ mod tests {
             Some(ResponseCode::NXDomain)
         );
         assert_eq!(counting.0.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    /// Should change: a source the responder does not admit gets no reply to an ANY query, a
+    /// non-Internet class or an unconvertible name — the replies the server writes by itself.
+    /// Should not change: an admitted source gets each of those replies (the control).
+    #[tokio::test]
+    async fn replies_the_server_writes_itself_go_only_to_admitted_sources() {
+        let any = WireQuery::query("example.com.".parse().unwrap(), WireRecordType::ANY);
+        let mut chaos = WireQuery::query("version.bind.".parse().unwrap(), WireRecordType::TXT);
+        chaos.set_query_class(DNSClass::CH);
+        let raw = WireQuery::query(
+            WireName::from_labels(vec!["δοκιμή".as_bytes(), b"com"]).unwrap(),
+            WireRecordType::A,
+        );
+
+        let admitted = tcp_server(10).await;
+        let mut conn = tokio::net::TcpStream::connect(admitted).await.unwrap();
+        for (query, expected) in [
+            (any.clone(), ResponseCode::NoError),
+            (chaos.clone(), ResponseCode::NotImp),
+            (raw.clone(), ResponseCode::ServFail),
+        ] {
+            let reply = ask_query(&mut conn, query).await;
+            assert_eq!(reply.map(|r| r.metadata.response_code), Some(expected));
+        }
+
+        let outside = tcp_server_with(10, Arc::new(AdmitsNobody)).await;
+        let mut conn = tokio::net::TcpStream::connect(outside).await.unwrap();
+        for query in [any, chaos, raw] {
+            assert!(ask_query(&mut conn, query).await.is_none());
+        }
+    }
+
+    /// Serves UDP on a loopback port through `serve`, the path the installed service uses.
+    async fn udp_server<R: Responder>(responder: Arc<R>) -> SocketAddr {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        let listener = Listener {
+            udp: vec![socket],
+            tcp: Vec::new(),
+        };
+        tokio::spawn(serve(listener, responder));
+        addr
+    }
+
+    /// Sends one datagram and returns the reply, or `None` if none arrives within a second.
+    async fn udp_ask(server: SocketAddr, packet: &[u8]) -> Option<Vec<u8>> {
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client.send_to(packet, server).await.unwrap();
+        let mut reply = vec![0u8; 4096];
+        let (len, _) = tokio::time::timeout(Duration::from_secs(1), client.recv_from(&mut reply))
+            .await
+            .ok()?
+            .ok()?;
+        reply.truncate(len);
+        Some(reply)
+    }
+
+    /// Should change: a datagram whose header reads but whose question does not gets no reply,
+    /// from an admitted source or not, rather than the "format error" a reply would carry.
+    /// Should not change: a well-formed query from an admitted source is answered (the control).
+    #[tokio::test]
+    async fn udp_sends_nothing_back_for_a_packet_it_cannot_parse() {
+        let mut query = Message::query();
+        query.add_query(WireQuery::query(
+            "example.com.".parse().unwrap(),
+            WireRecordType::A,
+        ));
+        let well_formed = query.to_vec().unwrap();
+        // ID, flags, one question, then a name label cut off after two of its three bytes.
+        let cut_off = [
+            0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0x03, b'a', b'b',
+        ];
+
+        let admitted = udp_server(Arc::new(AlwaysNotFound)).await;
+        assert!(udp_ask(admitted, &well_formed).await.is_some());
+        assert_eq!(udp_ask(admitted, &cut_off).await, None);
+
+        let outside = udp_server(Arc::new(AdmitsNobody)).await;
+        assert_eq!(udp_ask(outside, &cut_off).await, None);
+    }
+
+    /// Should change: a device that says it can take a larger reply (EDNS) gets the whole
+    /// answer in one datagram, told the size it may use, rather than a truncated reply that
+    /// sends it over to TCP; a size above 1232 bytes is lowered to 1232.
+    /// Should not change: a query without EDNS still gets a reply within 512 bytes.
+    #[tokio::test]
+    async fn a_large_answer_fits_one_datagram_when_the_device_can_take_it() {
+        let server = udp_server(Arc::new(ManyAddresses)).await;
+        let mut query = Message::query();
+        query.add_query(WireQuery::query(
+            "big.example.com.".parse().unwrap(),
+            WireRecordType::A,
+        ));
+        let plain = udp_ask(server, &query.to_vec().unwrap()).await.unwrap();
+        assert!(plain.len() <= 512);
+        assert!(Message::from_vec(&plain).unwrap().metadata.truncation);
+
+        let mut edns = Edns::new();
+        edns.set_max_payload(4096);
+        query.set_edns(edns);
+        let reply = udp_ask(server, &query.to_vec().unwrap()).await.unwrap();
+        let reply = Message::from_vec(&reply).unwrap();
+        assert!(!reply.metadata.truncation);
+        assert_eq!(reply.answers.len(), 40);
+        assert_eq!(reply.edns.map(|edns| edns.max_payload()), Some(1232));
+    }
+
+    /// Should change: a message that is itself a response gets no reply, so a forged one cannot
+    /// set this server talking to another.
+    /// Should not change: the same message sent as a query is answered (the control).
+    #[tokio::test]
+    async fn a_message_that_is_a_response_gets_no_reply() {
+        let mut message = Message::query();
+        message.add_query(WireQuery::query(
+            "example.com.".parse().unwrap(),
+            WireRecordType::A,
+        ));
+        let server = udp_server(Arc::new(AlwaysNotFound)).await;
+        assert!(udp_ask(server, &message.to_vec().unwrap()).await.is_some());
+
+        message.metadata.message_type = MessageType::Response;
+        assert_eq!(udp_ask(server, &message.to_vec().unwrap()).await, None);
+    }
+
+    /// Should change: a connection from a source that is not admitted is closed at once and
+    /// holds no slot, so such sources cannot crowd out the devices that are served.
+    /// Should not change: an admitted source still gets answers over TCP.
+    #[tokio::test]
+    async fn sources_that_are_not_admitted_hold_no_tcp_slot() {
+        // One listener for both families: `::1` is admitted, and 127.0.0.1 (which arrives as
+        // `::ffff:127.0.0.1`) is not.
+        let listener = TcpListener::bind("[::]:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let responder = Arc::new(AdmitsOnly(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+        tokio::spawn(serve_tcp(
+            listener,
+            Arc::new(Handler { responder }),
+            TcpSlots::new(2, 2),
+        ));
+
+        let mut outside = Vec::new();
+        for _ in 0..2 {
+            let mut conn = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
+            let mut byte = [0u8; 1];
+            let closed = tokio::time::timeout(Duration::from_secs(1), conn.read(&mut byte))
+                .await
+                .is_ok_and(|read| matches!(read, Ok(0) | Err(_)));
+            assert!(closed, "a source that is not admitted must be disconnected");
+            outside.push(conn);
+        }
+
+        let mut served = tokio::net::TcpStream::connect(("::1", port)).await.unwrap();
+        assert!(
+            ask(&mut served).await,
+            "the served device must still get an answer"
+        );
     }
 
     /// Should change: new connections are closed once the pool is full.

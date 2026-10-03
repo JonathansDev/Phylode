@@ -40,10 +40,16 @@ pub enum Admit {
     },
 }
 
+/// How many sources a full table forgets at once when none of its windows has ended: the
+/// least recently seen eighth. Making room in batches costs one pass over the table per batch
+/// of new sources rather than one per packet.
+const FORGET_AT_ONCE: usize = MAX_TRACKED / 8;
+
 #[derive(Debug)]
 struct Window {
     started: Instant,
     seen: u32,
+    last_seen: Instant,
 }
 
 /// A fixed window counted separately per source.
@@ -70,23 +76,18 @@ impl RateLimit {
             return Admit::Yes;
         };
         if !clients.contains_key(&client) && clients.len() >= MAX_TRACKED {
-            clients.retain(|_, w| now.duration_since(w.started) < WINDOW);
-            if clients.len() >= MAX_TRACKED {
-                // Table full and this is a new source: do not track it, answer as usual.
-                // Better to under-limit one device than to wrongly block a real one.
-                return Admit::Yes;
-            }
+            make_room(&mut clients, now);
         }
         let window = clients.entry(client).or_insert(Window {
             started: now,
             seen: 0,
+            last_seen: now,
         });
         if now.duration_since(window.started) >= WINDOW {
-            *window = Window {
-                started: now,
-                seen: 0,
-            };
+            window.started = now;
+            window.seen = 0;
         }
+        window.last_seen = now;
         window.seen = window.seen.saturating_add(1);
         if window.seen <= MAX_PER_WINDOW {
             Admit::Yes
@@ -98,9 +99,41 @@ impl RateLimit {
     }
 }
 
+/// Frees space in a full table: windows that have ended go first, and if none has, the least
+/// recently seen sources still within their limit are forgotten — the way bounded tables in
+/// Apple's Private Cloud Compute make room. Sources over
+/// their limit are kept until their window ends, unless every tracked source is over it.
+///
+/// What breaks if you change it: turning new sources away instead lets anyone who fills the
+/// table with forged addresses query without limit from their own; forgetting the busiest
+/// sources, or any source over its limit, lets a flooding device reset its own count by
+/// falling silent while new sources arrive. A forgotten source only starts counting again,
+/// so this never blocks a device wrongly.
+fn make_room(clients: &mut HashMap<IpAddr, Window>, now: Instant) {
+    clients.retain(|_, window| now.duration_since(window.started) < WINDOW);
+    if clients.len() < MAX_TRACKED {
+        return;
+    }
+    let any_within_limit = clients.values().any(|window| window.seen <= MAX_PER_WINDOW);
+    let forgettable = |window: &Window| !any_within_limit || window.seen <= MAX_PER_WINDOW;
+    let mut last_seen: Vec<Instant> = clients
+        .values()
+        .filter(|window| forgettable(window))
+        .map(|window| window.last_seen)
+        .collect();
+    let batch = FORGET_AT_ONCE.min(last_seen.len());
+    let cutoff = *last_seen.select_nth_unstable(batch - 1).1;
+    clients.retain(|_, window| !forgettable(window) || window.last_seen > cutoff);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A distinct private address for each `n`, standing in for forged sources.
+    fn forged(n: u32) -> IpAddr {
+        IpAddr::from((0x0a00_0000 + n).to_be_bytes())
+    }
 
     fn device(n: u8) -> IpAddr {
         IpAddr::from([192, 168, 1, n])
@@ -149,20 +182,107 @@ mod tests {
         }
     }
 
-    /// Should change: the number of tracked sources is capped rather than growing without
-    /// bound. Should not change: a new source arriving with a full table is still answered.
+    /// Should change: a source that first appears once the table is full is still counted, so
+    /// filling the table with forged addresses does not free another address from its limit.
+    /// Should not change: its queries up to the limit are answered.
     #[test]
-    fn the_number_of_tracked_sources_is_capped() {
+    fn a_source_arriving_at_a_full_table_is_still_limited() {
         let limit = RateLimit::new();
-        let now = Instant::now();
+        let start = Instant::now();
         for n in 0..MAX_TRACKED as u32 {
-            limit.check(IpAddr::from((0x0a00_0000 + n).to_be_bytes()), now);
+            limit.check(forged(n), start);
         }
-        assert_eq!(limit.check(device(250), now), Admit::Yes);
-        assert_eq!(limit.clients.lock().unwrap().len(), MAX_TRACKED);
+        let later = start + Duration::from_secs(1);
+        for _ in 0..MAX_PER_WINDOW {
+            assert_eq!(limit.check(device(250), later), Admit::Yes);
+        }
+        assert_eq!(limit.check(device(250), later), Admit::No { first: true });
+    }
 
-        // Once the window passes, stale entries are cleared and new sources are tracked again.
-        limit.check(device(251), now + WINDOW);
-        assert!(limit.clients.lock().unwrap().len() < MAX_TRACKED);
+    /// Should change: while new forged sources keep arriving, a device that keeps querying
+    /// stays counted and reaches its limit.
+    /// Should not change: the table never grows past its cap.
+    #[test]
+    fn a_busy_device_stays_counted_through_a_flood_of_new_sources() {
+        let limit = RateLimit::new();
+        let start = Instant::now();
+        for n in 0..MAX_TRACKED as u32 {
+            limit.check(forged(n), start);
+        }
+        for i in 0..MAX_PER_WINDOW {
+            let now = start + Duration::from_millis(u64::from(i) + 1);
+            assert_eq!(limit.check(device(250), now), Admit::Yes);
+            for k in 0..8 {
+                limit.check(forged(MAX_TRACKED as u32 + i * 8 + k), now);
+            }
+            assert!(limit.clients.lock().unwrap().len() <= MAX_TRACKED);
+        }
+        let end = start + Duration::from_millis(u64::from(MAX_PER_WINDOW) + 1);
+        assert_eq!(limit.check(device(250), end), Admit::No { first: true });
+    }
+
+    /// Should change: a device over its limit that falls silent while new sources fill the
+    /// table is not forgotten, so it cannot come back to a fresh allowance before its window
+    /// ends. Should not change: room is still made for every new source, and the device is
+    /// answered again once its window has ended.
+    #[test]
+    fn a_device_over_its_limit_is_not_forgotten_to_make_room() {
+        let limit = RateLimit::new();
+        let start = Instant::now();
+        for _ in 0..=MAX_PER_WINDOW {
+            limit.check(device(250), start);
+        }
+        let later = start + Duration::from_secs(1);
+        for n in 0..MAX_TRACKED as u32 * 2 {
+            assert_eq!(limit.check(forged(n), later), Admit::Yes);
+            assert!(limit.clients.lock().unwrap().len() <= MAX_TRACKED);
+        }
+        assert_eq!(limit.check(device(250), later), Admit::No { first: false });
+        assert_eq!(limit.check(device(250), start + WINDOW), Admit::Yes);
+    }
+
+    /// Should not change: when every tracked source is over its limit, room is still made and
+    /// a new device is answered — keeping the network online comes first.
+    #[test]
+    fn a_new_device_is_answered_even_when_every_tracked_source_is_over_its_limit() {
+        let limit = RateLimit::new();
+        let start = Instant::now();
+        for n in 0..MAX_TRACKED as u32 {
+            for _ in 0..=MAX_PER_WINDOW {
+                limit.check(forged(n), start);
+            }
+        }
+        let later = start + Duration::from_secs(1);
+        assert_eq!(limit.check(device(250), later), Admit::Yes);
+        assert!(limit.clients.lock().unwrap().len() <= MAX_TRACKED);
+    }
+
+    /// Should change: making room forgets a whole batch at once, so the next new sources are
+    /// added without another pass over the table.
+    /// Should not change: windows that have ended are cleared first.
+    #[test]
+    fn a_full_table_makes_room_in_batches_and_drops_ended_windows_first() {
+        let limit = RateLimit::new();
+        let start = Instant::now();
+        for n in 0..MAX_TRACKED as u32 {
+            limit.check(forged(n), start + Duration::from_nanos(u64::from(n)));
+        }
+        let later = start + Duration::from_secs(1);
+        limit.check(device(250), later);
+        assert_eq!(
+            limit.clients.lock().unwrap().len(),
+            MAX_TRACKED - FORGET_AT_ONCE + 1
+        );
+
+        let ended = RateLimit::new();
+        for n in 0..MAX_TRACKED as u32 {
+            ended.check(forged(n), start);
+        }
+        ended.check(device(251), start + WINDOW);
+        assert_eq!(
+            ended.clients.lock().unwrap().len(),
+            1,
+            "every window from the first minute has ended, so all of them make way"
+        );
     }
 }

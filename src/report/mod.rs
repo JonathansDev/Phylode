@@ -269,7 +269,7 @@ impl Summary {
             (Some(only), _) => only.clone(),
             _ => "(no dates given)".to_string(),
         };
-        out.push_str(&format!("Gatekeeper, week of {range}\n\n"));
+        out.push_str(&format!("Phylode, week of {range}\n\n"));
 
         if self.total_queries == 0 {
             out.push_str("No queries were recorded in this period.\n");
@@ -296,7 +296,7 @@ impl Summary {
         // your house". It gets its own sentence.
         if self.rebind_blocked > 0 {
             out.push_str(&format!(
-                "   ⚠️ Also dropped {} answers pointing at devices inside your network — \
+                "   Warning: also dropped {} answers pointing at devices inside your network — \
                  that is how a domain name gets used to attack devices on your network\n",
                 self.rebind_blocked
             ));
@@ -346,7 +346,7 @@ impl Summary {
             }
         }
 
-        out.push_str("\n3. The gatekeeper's own health\n");
+        out.push_str("\n3. Phylode's own health\n");
         let restarts = self.restart_count();
         if restarts > 1 {
             out.push_str(&format!(
@@ -363,7 +363,7 @@ impl Summary {
         }
         if self.servfail_queries > 0 {
             out.push_str(&format!(
-                "   · {} queries got a failure from upstream — neither the gatekeeper nor the \
+                "   · {} queries got a failure from upstream — neither Phylode nor the \
                  upstream is broken; usually those domains' own name servers are\n",
                 self.servfail_queries
             ));
@@ -433,7 +433,7 @@ impl Summary {
         let no_records = self.events.is_empty() && self.total_queries == 0;
         if no_records {
             out.push_str(
-                "   ⚠️ Cannot tell — there is not a single record for this period (the service \
+                "   Warning: cannot tell — there is not a single record for this period (the service \
                  was not running, or the journal directory is not writable).\n",
             );
         } else if unprotected.is_empty() && self.fail_open_queries == 0 {
@@ -441,28 +441,31 @@ impl Summary {
         } else {
             if self.fail_open_queries > 0 {
                 out.push_str(&format!(
-                    "   ⚠️ {} queries were allowed through while the blocklist was unavailable — \
+                    "   Warning: {} queries were allowed through while the blocklist was unavailable — \
                      nothing was being blocked during that window\n",
                     self.fail_open_queries
                 ));
             }
             for (time, kind, detail) in unprotected {
-                out.push_str(&format!("   ⚠️ {time} {} — {detail}\n", event_label(kind)));
+                out.push_str(&format!(
+                    "   Warning: {time} {} — {detail}\n",
+                    event_label(kind)
+                ));
             }
         }
 
         out.push_str("\n7. Were any records dropped?\n");
         let dropped = self.dropped_events();
         if no_records {
-            out.push_str("   ⚠️ Cannot tell — there are no journal files for this period.\n");
+            out.push_str("   Warning: cannot tell — there are no journal files for this period.\n");
         } else if dropped.is_empty() && self.unreadable_files.is_empty() {
             out.push_str("   No — the journal for this period is complete.\n");
         } else {
             for (time, _, detail) in dropped {
-                out.push_str(&format!("   ⚠️ {time} records dropped: {detail}\n"));
+                out.push_str(&format!("   Warning: {time} records dropped: {detail}\n"));
             }
             for file in &self.unreadable_files {
-                out.push_str(&format!("   ⚠️ Could not read journal file {file}\n"));
+                out.push_str(&format!("   Warning: could not read journal file {file}\n"));
             }
         }
 
@@ -585,6 +588,47 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Should change: an update that could not be used while the previous list kept blocking
+    /// is listed under Phylode's own health, not as a window with no protection.
+    /// Should not change: having no list at all still counts as a window with no protection
+    /// (the control, from the shared fixture).
+    #[test]
+    fn a_refused_update_with_the_previous_list_kept_is_not_a_gap() {
+        let dir = std::env::temp_dir().join(format!("phylode-report-{}-kept", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("2026-09-14.tsv"),
+            QUERIES.replace("fail-open", "allowed"),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("events-2026-09-14.tsv"),
+            "2026-09-14 09:59:00\tstarted\tPhylode started\n\
+             2026-09-14 10:00:04\tblocklist-kept\tblocklist list.txt is larger than 64 MB\n",
+        )
+        .unwrap();
+        let s = Summary::gather(&dir, &one_day());
+        assert!(s.unprotected_events().is_empty());
+        let text = s.render();
+        let item_three = &text[text.find("3. ").unwrap()..text.find("4. ").unwrap()];
+        assert!(
+            item_three.contains("blocking continued with the lists already loaded"),
+            "{item_three}"
+        );
+        assert!(text.contains("No — protection was continuous."), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let control = write_fixture("kept-control");
+        assert_eq!(
+            Summary::gather(&control, &one_day())
+                .unprotected_events()
+                .len(),
+            1
+        );
+        let _ = std::fs::remove_dir_all(&control);
+    }
+
     #[test]
     fn answers_dropped_for_pointing_inward_are_counted_separately() {
         // This is not the same thing as a blocklist hit; merged together, an attack on the
@@ -680,7 +724,7 @@ mod tests {
         // complete" would be a silent failure.
         assert!(!text.contains("protection was continuous"));
         assert!(!text.contains("journal for this period is complete"));
-        assert!(text.contains("Cannot tell"));
+        assert!(text.contains("Warning: cannot tell"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -692,7 +736,7 @@ mod tests {
             assert!(text.contains(marker), "item {marker} is missing");
         }
         assert!(
-            text.contains("⚠️"),
+            text.contains("Warning:"),
             "an unprotected window must carry a warning marker"
         );
         let _ = std::fs::remove_dir_all(&dir);

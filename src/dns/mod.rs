@@ -46,11 +46,20 @@ impl Name {
         &self.0
     }
 
-    /// Builds from text, normalizing to lowercase with no trailing dot.
-    /// The allow/block commands and the tests both go through this, so they share exactly the
-    /// normalization applied to names arriving from the wire.
+    /// Builds from text already in ASCII form, normalizing to lowercase with no trailing dot.
+    /// Unicode is kept as it is; text a person typed goes through [`Name::from_typed`].
     pub fn parse(text: &str) -> Self {
         Self(text.trim_end_matches('.').to_ascii_lowercase())
+    }
+
+    /// Builds from a name a person typed, converting an internationalized domain to the
+    /// `xn--` form queries arrive in. Returns `None` for text that is not a domain.
+    ///
+    /// What breaks if you change it: skip the conversion and `phylode allow bücher.de` is
+    /// stored in Unicode, which no query ever matches — the allow silently does nothing.
+    pub fn from_typed(text: &str) -> Option<Self> {
+        let wire = hickory_proto::rr::Name::from_utf8(text.trim()).ok()?;
+        Self::from_wire(&wire)
     }
 
     /// Builds from a wire-format name. Returns `None` for anything that does not convert back
@@ -202,20 +211,19 @@ impl Records {
             .collect()
     }
 
-    /// The names this set's CNAMEs point to (lowercase, no trailing dot).
+    /// The names this set's CNAMEs point to, normalized exactly as query names are
+    /// ([`Name::from_wire`]: `xn--` punycode, lowercase, no trailing dot).
     /// The gatekeeper matches these against the blocklist to catch CNAME cloaking: a
     /// first-party-looking subdomain that actually resolves to a tracker.
+    ///
+    /// What breaks if you change it: the library's `to_string` decodes punycode to Unicode,
+    /// which no blocklist entry is written in, so an internationalized tracker behind an alias
+    /// would pass.
     pub fn cname_targets(&self) -> Vec<String> {
         self.0
             .iter()
             .filter_map(|record| match &record.data {
-                RData::CNAME(target) => Some(
-                    target
-                        .0
-                        .to_string()
-                        .trim_end_matches('.')
-                        .to_ascii_lowercase(),
-                ),
+                RData::CNAME(target) => Name::from_wire(&target.0).map(|name| name.0),
                 _ => None,
             })
             .collect()
@@ -321,8 +329,9 @@ pub enum Response {
     NoRecords { ttl: Duration },
     /// A server-side failure (every upstream down and nothing in the cache).
     Failure,
-    /// Return nothing at all. Used only for a device querying too often — any answer would be
-    /// continuing to serve it, and a REFUSED would send it to an unfiltered resolver.
+    /// Return nothing at all. Used for a source outside the served networks and for a device
+    /// querying too often — any answer would be continuing to serve it, and a REFUSED would
+    /// send it to an unfiltered resolver.
     Ignored,
 }
 
@@ -333,6 +342,13 @@ pub enum Response {
 /// device.
 pub trait Responder: Send + Sync + 'static {
     fn respond(&self, query: &Query, client: IpAddr) -> impl Future<Output = Response> + Send;
+
+    /// Whether `client` is served at all, counting this against the same limits as `respond`.
+    /// Asked once per TCP connection before it takes a slot, and for each request the server
+    /// answers by itself (an unsupported opcode or class, an ANY query, a malformed name).
+    /// What breaks if you change it: returning true unconditionally lets any source on the
+    /// internet get error replies — usable for reflection — and fill every TCP slot.
+    fn admits(&self, client: IpAddr) -> bool;
 }
 
 #[cfg(test)]
@@ -420,5 +436,19 @@ mod tests {
             records.cname_targets(),
             vec!["tracker.evil.net".to_string()]
         );
+    }
+
+    /// Should change: an internationalized alias target stays in `xn--` punycode, the form
+    /// blocklists and query names use, so a list entry for it matches.
+    /// Should not change: the conversion is the same one query names go through.
+    #[test]
+    fn internationalized_alias_targets_stay_in_punycode() {
+        let records = Records::with_cname(
+            &Name::parse("metrics.example.com"),
+            Duration::from_secs(60),
+            "XN--FIQ228C.com",
+            "1.2.3.4".parse().unwrap(),
+        );
+        assert_eq!(records.cname_targets(), vec!["xn--fiq228c.com".to_string()]);
     }
 }
