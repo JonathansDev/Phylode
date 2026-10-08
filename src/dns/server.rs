@@ -38,6 +38,14 @@ pub mod fuzz;
 /// without a limit, opening many connections that send nothing exhausts the connection count.
 const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long a TCP connection may stay open in all, however busy. Ours, with no industry
+/// source: a device needs TCP only for the odd truncated answer, done in a second or two.
+///
+/// What breaks if you change it: the idle limit alone resets with every query, so a device
+/// asking once every nine seconds keeps its connections, and three devices doing it hold the
+/// whole pool; other devices' truncated answers then fail.
+const TCP_MAX_LIFETIME: Duration = Duration::from_secs(60);
+
 /// The retry and expire fields, in seconds, of the SOA in a blocked response.
 /// These do not affect how soon a device asks again (the TTL decides that); they only give the
 /// response the shape RFC 2308 requires.
@@ -62,6 +70,14 @@ const TCP_RESPONSE_BUFFER: usize = 4;
 /// used when an answer is truncated, so 10 is plenty. New connections arriving at the cap are
 /// closed immediately and the device retries.
 const MAX_TCP_CONNECTIONS: usize = 10;
+
+/// Maximum UDP queries being handled at once, across every UDP socket; what arrives past it is
+/// dropped. Ours: a few hundred devices each in the middle of a page load stay well below it.
+///
+/// What breaks if you change it: without a cap, each datagram that parses becomes a task
+/// before the served-network and rate-limit checks run, so a flood grows memory with no
+/// bound. Too low and an ordinary burst gets dropped; devices retry after about a second.
+const MAX_UDP_IN_PROGRESS: usize = 1024;
 
 /// Maximum concurrent TCP connections from one source address. The 3 is ours, with no industry
 /// source: it lets the pool of 10 serve at least three devices.
@@ -179,20 +195,32 @@ impl Listener {
 ///
 /// Both UDP and TCP are received here rather than by the library: its UDP loop answers a
 /// datagram it cannot parse before any admission check, and its TCP path has no total
-/// connection cap. Returns only when a UDP socket stops, so the supervisor restarts the service.
+/// connection cap. Returns only when a receive loop stops, so the supervisor restarts the service.
 pub async fn serve<R: Responder>(listener: Listener, responder: Arc<R>) -> Result<(), NetError> {
     let handler = Arc::new(Handler { responder });
+    // Every receive loop is watched: when any of them ends, so does the service, and launchd
+    // starts it again. What breaks if you change it: the self health check only probes UDP,
+    // so a TCP loop that died unwatched would leave truncated answers failing for good.
+    let mut loops = JoinSet::new();
     let slots = TcpSlots::new(MAX_TCP_CONNECTIONS, MAX_TCP_PER_SOURCE);
     for tcp in listener.tcp {
-        tokio::spawn(serve_tcp(tcp, Arc::clone(&handler), Arc::clone(&slots)));
+        let (handler, slots) = (Arc::clone(&handler), Arc::clone(&slots));
+        loops.spawn(async move {
+            serve_tcp(tcp, handler, slots, TCP_MAX_LIFETIME).await;
+            Err(NetError::from("a TCP listener stopped"))
+        });
     }
-    let mut udp = JoinSet::new();
+    let udp_slots = Arc::new(Semaphore::new(MAX_UDP_IN_PROGRESS));
     for socket in listener.udp {
-        udp.spawn(serve_udp(socket, Arc::clone(&handler)));
+        loops.spawn(serve_udp(
+            socket,
+            Arc::clone(&handler),
+            Arc::clone(&udp_slots),
+        ));
     }
-    match udp.join_next().await {
+    match loops.join_next().await {
         Some(Ok(stopped)) => stopped,
-        Some(Err(_)) => Err(NetError::from("the UDP receive task stopped unexpectedly")),
+        Some(Err(_)) => Err(NetError::from("a receive loop stopped unexpectedly")),
         None => std::future::pending().await,
     }
 }
@@ -206,6 +234,7 @@ pub async fn serve<R: Responder>(listener: Listener, responder: Arc<R>) -> Resul
 async fn serve_udp<R: Responder>(
     socket: UdpSocket,
     handler: Arc<Handler<R>>,
+    slots: Arc<Semaphore>,
 ) -> Result<(), NetError> {
     // Replies go to each datagram's own source; this address is never used.
     let unused = SocketAddr::from(([127, 255, 255, 254], 0));
@@ -231,15 +260,35 @@ async fn serve_udp<R: Responder>(
         let Ok(request) = Request::from_bytes(bytes, from, Protocol::Udp) else {
             continue;
         };
+        let Some(slot) = udp_slot(&slots, from.ip()) else {
+            continue;
+        };
         let reply_to = ResponseHandle::new(from, sender.with_remote_addr(from), Protocol::Udp);
         let handler = Arc::clone(&handler);
         tokio::spawn(async move {
             handler
                 .handle_request::<_, TokioTime>(&request, reply_to)
                 .await;
+            drop(slot);
         });
     }
     Err(NetError::from("the UDP socket closed"))
+}
+
+/// Whether a datagram from `source` gets handled: `Some` with the slot it holds until the
+/// handling ends, or `None` to drop it because every slot is taken. Loopback is handled
+/// without a slot.
+///
+/// What breaks if you change it: the self health check arrives over loopback and must never
+/// be the one dropped, or a flood makes a working service restart itself. macOS discards
+/// loopback sources arriving on any other interface (XNU `ip_input`, `ip6_input`), so they
+/// cannot be forged from the network.
+fn udp_slot(slots: &Arc<Semaphore>, source: IpAddr) -> Option<Option<OwnedSemaphorePermit>> {
+    match Arc::clone(slots).try_acquire_owned() {
+        Ok(permit) => Some(Some(permit)),
+        Err(_) if source.to_canonical().is_loopback() => Some(None),
+        Err(_) => None,
+    }
 }
 
 /// The accept loop for one TCP listener. It does what the library's own loop does, plus
@@ -253,6 +302,7 @@ async fn serve_tcp<R: Responder>(
     listener: TcpListener,
     handler: Arc<Handler<R>>,
     slots: Arc<TcpSlots>,
+    lifetime: Duration,
 ) {
     loop {
         let (socket, src) = match listener.accept().await {
@@ -281,18 +331,21 @@ async fn serve_tcp<R: Responder>(
                 TCP_RESPONSE_BUFFER,
             );
             let mut messages = TimeoutStream::new(stream, TCP_IDLE_TIMEOUT);
-            while let Some(Ok(message)) = messages.next().await {
-                let (bytes, from) = message.into_parts();
-                // A packet that does not parse ends the connection: untrusted input gets no
-                // response and never panics.
-                let Ok(request) = Request::from_bytes(bytes, from, Protocol::Tcp) else {
-                    return;
-                };
-                let reply_to = ResponseHandle::new(from, sender.clone(), Protocol::Tcp);
-                handler
-                    .handle_request::<_, TokioTime>(&request, reply_to)
-                    .await;
-            }
+            let connection = async {
+                while let Some(Ok(message)) = messages.next().await {
+                    let (bytes, from) = message.into_parts();
+                    // A packet that does not parse ends the connection: untrusted input gets
+                    // no response and never panics.
+                    let Ok(request) = Request::from_bytes(bytes, from, Protocol::Tcp) else {
+                        return;
+                    };
+                    let reply_to = ResponseHandle::new(from, sender.clone(), Protocol::Tcp);
+                    handler
+                        .handle_request::<_, TokioTime>(&request, reply_to)
+                        .await;
+                }
+            };
+            let _ = tokio::time::timeout(lifetime, connection).await;
         });
     }
 }
@@ -724,6 +777,7 @@ mod tests {
             listener,
             Arc::new(Handler { responder }),
             TcpSlots::new(total, per_source),
+            TCP_MAX_LIFETIME,
         ));
         addr
     }
@@ -928,6 +982,28 @@ mod tests {
         Some(reply)
     }
 
+    /// Should change: with every slot taken, a datagram from the network is dropped, and a
+    /// slot given back makes room again.
+    /// Should not change: loopback (the self health check) is handled even when full.
+    #[test]
+    fn udp_drops_past_the_cap_except_loopback() {
+        let slots = Arc::new(Semaphore::new(1));
+        let device: IpAddr = "192.168.0.20".parse().unwrap();
+        let held = udp_slot(&slots, device).expect("one slot is free");
+        assert!(held.is_some());
+
+        assert!(udp_slot(&slots, device).is_none(), "full: dropped");
+        for loopback in ["127.0.0.1", "::1", "::ffff:127.0.0.1"] {
+            assert!(
+                matches!(udp_slot(&slots, loopback.parse().unwrap()), Some(None)),
+                "{loopback}"
+            );
+        }
+
+        drop(held);
+        assert!(matches!(udp_slot(&slots, device), Some(Some(_))));
+    }
+
     /// Should change: a datagram whose header reads but whose question does not gets no reply,
     /// from an admitted source or not, rather than the "format error" a reply would carry.
     /// Should not change: a well-formed query from an admitted source is answered (the control).
@@ -1009,6 +1085,7 @@ mod tests {
             listener,
             Arc::new(Handler { responder }),
             TcpSlots::new(2, 2),
+            TCP_MAX_LIFETIME,
         ));
 
         let mut outside = Vec::new();
@@ -1058,6 +1135,34 @@ mod tests {
             ask(&mut fourth).await,
             "a closed connection must return its slot"
         );
+    }
+
+    /// Should change: a connection that keeps asking is still closed once its lifetime is up,
+    /// and its slot comes back.
+    /// Should not change: within the lifetime, repeated queries on it are answered.
+    #[tokio::test]
+    async fn a_busy_tcp_connection_is_closed_when_its_lifetime_is_up() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_tcp(
+            listener,
+            Arc::new(Handler {
+                responder: Arc::new(AlwaysNotFound),
+            }),
+            TcpSlots::new(1, 1),
+            Duration::from_millis(600),
+        ));
+
+        let mut busy = tokio::net::TcpStream::connect(addr).await.unwrap();
+        for _ in 0..3 {
+            assert!(ask(&mut busy).await, "answered within the lifetime");
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(!ask(&mut busy).await, "closed once the lifetime is up");
+
+        let mut next = tokio::net::TcpStream::connect(addr).await.unwrap();
+        assert!(ask(&mut next).await, "the slot came back");
     }
 
     #[tokio::test]

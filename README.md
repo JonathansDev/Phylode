@@ -26,6 +26,18 @@ downloads both every day at 04:17 and switches to a new copy only after checking
 complete, keeping the previous one. The lists aren't part of this repository; HaGeZi
 publishes them under GPL-3.0.
 
+To block less or more, change `protection` in `/usr/local/etc/phylode.conf`, then run
+`sudo phylode install` again:
+
+| Setting | First list | Suits |
+|---|---|---|
+| `relaxed` | Multi NORMAL | Networks where nobody will unblock a site |
+| `standard` (default) | Multi PRO | Most networks |
+| `strict` | Multi PRO++ | Networks where someone will run `phylode allow` to fix the odd wrong block |
+
+Every level uses the same threat intelligence feed. HaGeZi's strictest tier, Ultimate,
+isn't offered: HaGeZi says it stops some apps working.
+
 Some services are never blocked, whatever a list says: `captive.apple.com`, which Apple
 devices use to find Wi-Fi sign-in pages, and Apple's push notification and Private Relay
 services.
@@ -76,10 +88,12 @@ that it's working, and how to set up devices one by one if you can't change your
 router's settings.
 
 Phylode answers devices on the private address ranges that home and office networks use
-(10.x, 172.16–31.x, 192.168.x, 100.64–127.x, 169.254.x, and IPv6 `fc00::/7` and
-`fe80::/10`), and no one else. If your network uses public addresses, add a
-`serve_network` line to `/usr/local/etc/phylode.conf`, then run `sudo phylode install`
-again.
+(10.x, 172.16–31.x, 192.168.x, 169.254.x, and IPv6 `fc00::/7` and `fe80::/10`), and no
+one else. 100.64–127.x is answered too while the Mac itself has an address there, as on
+routers that hand it out; a VPN such as Tailscale also uses that range, and its peers are
+not answered unless you add it. If your network uses public addresses, or you want VPN
+peers to use Phylode, add a `serve_network` line to `/usr/local/etc/phylode.conf`, then
+run `sudo phylode install` again.
 
 ## Allow or block a website
 
@@ -106,8 +120,8 @@ You need an administrator account to change the lists.
 
 ## Turn Phylode off or uninstall it
 
-- `sudo phylode off` sets your Mac's DNS back to automatic. Other devices keep using
-  Phylode until you change your router's settings.
+- `sudo phylode off` puts your Mac's DNS back to what it was before `phylode on`. Other
+  devices keep using Phylode until you change your router's settings.
 - `sudo phylode uninstall` turns Phylode off and removes it. Your settings, lists and
   query journal stay on your Mac.
 
@@ -130,15 +144,20 @@ browsing history of everyone on your network, and your settings.
   uses). If every upstream server is unreachable, it answers from recent results.
 - **Your query journal stays on your Mac.** Lookups are kept for 10 days and weekly
   summaries for 12 weeks, and a day's lookups take at most 200 MB, so the journal can't
-  fill your disk. Nothing is sent anywhere, and there's no remote access.
+  fill your disk. Every administrator account on the Mac can read it; standard accounts
+  can't. Nothing is sent anywhere, and there's no remote access.
 - **Allowing works right away.** Devices remember a blocked answer for only 2 seconds.
 - **Devices aren't pushed to another DNS server.** Phylode never answers REFUSED, which
   would make devices switch servers and stop being filtered. A device sending too many
   lookups, or one outside the networks Phylode serves, gets no answer at all.
 - **Your local network stays private.** Answers that point back into your network are
   discarded (DNS rebinding protection), names that exist only on your network are never
-  sent out, and trackers hidden behind an innocent-looking alias (CNAME cloaking) are
-  blocked too.
+  sent out, and trackers hidden behind an innocent-looking alias (CNAME cloaking, or an
+  HTTPS record pointing elsewhere) are blocked too. "Your network" means the private
+  ranges, any `serve_network`, and the IPv6 network your Mac is on, as Apple defines a
+  local network. If a name of your own points at a device at home, such as a
+  remote-access name for a NAS, the weekly summary lists it; add an `internal_domain`
+  line for it to `/usr/local/etc/phylode.conf`.
 - **It looks after itself.** Every 10 seconds, Phylode checks that it's still answering
   and restarts if it isn't. An upstream server that stops responding is tried again and
   returns when it recovers.
@@ -149,7 +168,7 @@ browsing history of everyone on your network, and your settings.
 
 Phylode works and runs every day, but there's no release yet: `main` is the current
 version. It's about 11,000 lines of Rust with 9 direct dependencies (181 packages in
-`Cargo.lock`) and 224 tests. Four entry points — packets from devices, packets from
+`Cargo.lock`) and 262 tests. Four entry points — packets from devices, packets from
 upstream servers, the blocklist parser and the configuration parser — are fuzzed by a
 GitHub Actions workflow.
 

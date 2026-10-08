@@ -119,3 +119,64 @@ fn the_default_config_reads_exactly_the_lists_the_updater_writes() {
         );
     }
 }
+
+#[test]
+fn the_updater_knows_every_protection_level_and_the_default_config_sets_one() {
+    // A level the service accepts but the updater does not recognize downloads `standard` while
+    // `phylode status` reports the other — the network blocks something other than what it says.
+    let updater = deploy_file("update-blocklists.sh");
+    for word in ["relaxed", "standard", "strict"] {
+        let line = format!("protection = {word}\nlisten = 0.0.0.0:53\nupstream = tls 1.1.1.1 x");
+        let level = phylode::config::Config::parse(&line)
+            .expect("the service accepts every level")
+            .protection();
+        assert_eq!(level.name(), word);
+        assert!(
+            updater.contains(&format!("  {word}) main_file=")),
+            "the updater has no case for protection = {word}"
+        );
+    }
+    let config = phylode::config::Config::parse(&deploy_file("phylode.conf"))
+        .expect("the default configuration parses");
+    assert_eq!(config.protection().name(), "standard");
+}
+
+#[test]
+fn the_list_update_reads_the_configuration_the_installer_writes() {
+    // Without the configuration path the updater reads its built-in default, which is only
+    // right while the two agree.
+    let path = phylode::install::CONFIG_PATH;
+    assert!(
+        deploy_file("com.Phylode.blocklist-update.plist")
+            .contains(&format!("<string>{path}</string>")),
+        "the list update is not given {path}"
+    );
+}
+
+#[test]
+fn every_log_the_plists_write_is_rotated() {
+    // A log launchd writes that newsyslog does not know about grows without end.
+    let rotation = deploy_file("phylode.newsyslog.conf");
+    let rotated: Vec<&str> = rotation
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .filter_map(|line| line.split_whitespace().next())
+        .collect();
+    for plist in [
+        "com.Phylode.gatekeeper.plist",
+        "com.Phylode.blocklist-update.plist",
+    ] {
+        let text = deploy_file(plist);
+        let paths = text
+            .split("<string>")
+            .filter_map(|rest| rest.split_once("</string>"))
+            .map(|(value, _)| value)
+            .filter(|value| value.starts_with("/var/log/"));
+        for path in paths {
+            assert!(
+                rotated.contains(&path),
+                "{plist} writes {path}, which is not rotated"
+            );
+        }
+    }
+}

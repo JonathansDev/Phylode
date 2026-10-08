@@ -22,7 +22,8 @@ use phylode::gatekeeper::Gatekeeper;
 use phylode::health;
 use phylode::install;
 use phylode::journal::{self, EventKind, Journal, LocalZone};
-use phylode::policy::{Allowlist, Blocklist, RebindGuard, ServedNetworks};
+use phylode::log_line;
+use phylode::policy::{Allowlist, Blocklist, RebindGuard, ServedNetworks, SharedAddressSpace};
 use phylode::report;
 use phylode::upstream::{self, Conductor};
 
@@ -36,7 +37,7 @@ const USAGE: &str = "\
 Usage:
   sudo phylode install           install or update the boot service
   sudo phylode on                point this Mac's DNS at it
-  sudo phylode off               put this Mac's DNS back to automatic
+  sudo phylode off               put this Mac's DNS back as it was before on
   sudo phylode uninstall         remove the service (your lists and journal stay)
   phylode allow <domain>         allow a domain
   phylode block <domain>         block a domain
@@ -53,7 +54,7 @@ fn main() -> ExitCode {
     match Command::parse(&args) {
         Ok(command) => command.run(),
         Err(message) => {
-            eprintln!("{message}");
+            log_line!("{message}");
             ExitCode::from(2)
         }
     }
@@ -157,7 +158,18 @@ impl Command {
             Self::Status { config_path } => status(&config_path),
             Self::Diagnostics { config_path } => diagnostics(&config_path),
             Self::Report { config_path, days } => weekly_report(&config_path, days),
-            Self::Install => finish(install::install()),
+            Self::Install => {
+                let result = install::install();
+                let failed = result.is_err();
+                let code = finish(result);
+                if failed && install::this_mac_uses_it() {
+                    log_line!(
+                        "This Mac still uses Phylode for DNS, and it may not be running now. To \
+                         get DNS back until install succeeds: sudo phylode off"
+                    );
+                }
+                code
+            }
             Self::On => finish(install::on().map(|switched| {
                 println!("This Mac now uses Phylode for DNS on:");
                 for service in switched.services {
@@ -171,7 +183,7 @@ impl Command {
                 if services.is_empty() {
                     println!("No network service was using Phylode; nothing changed.");
                 } else {
-                    println!("DNS is back to automatic on:");
+                    println!("DNS is back to how it was before phylode on, on:");
                     for service in services {
                         println!("  {service}");
                     }
@@ -179,7 +191,7 @@ impl Command {
             })),
             Self::Uninstall => finish(install::uninstall().map(|restored| {
                 for service in restored {
-                    println!("DNS back to automatic: {service}");
+                    println!("DNS back as it was: {service}");
                 }
                 println!("Removed.\n\n{}", install::leftovers_message());
             })),
@@ -206,7 +218,7 @@ fn finish(result: Result<(), install::InstallError>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("Did not finish: {error}");
+            log_line!("Did not finish: {error}");
             ExitCode::FAILURE
         }
     }
@@ -224,7 +236,7 @@ fn edit(config_path: &Path, domain: &str, action: EditFn) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(error) => {
-            eprintln!("{error}");
+            log_line!("{error}");
             ExitCode::from(2)
         }
     }
@@ -270,6 +282,11 @@ fn status(config_path: &Path) -> ExitCode {
         );
     }
     println!(
+        "Protection: {} ({}, updated daily)",
+        config.protection().name(),
+        config.protection().lists()
+    );
+    println!(
         "Blocked answers cached by devices for: {:?}",
         config.block_ttl()
     );
@@ -284,10 +301,11 @@ fn status(config_path: &Path) -> ExitCode {
     );
     for path in config.blocklists() {
         println!(
-            "  · {}{}{}",
+            "  · {}{}{}{}",
             path.display(),
             exists_mark(path),
-            age_mark(path)
+            age_mark(path),
+            unusable_mark(path)
         );
     }
     // Load them the way the service does, so the number matches what the service sees.
@@ -295,8 +313,8 @@ fn status(config_path: &Path) -> ExitCode {
     let optional: Vec<&Path> = config.user_blocklist().into_iter().collect();
     match blocklist.load_all(config.blocklists(), &optional) {
         Ok(_) => println!(
-            "  {} domains will be blocked in total",
-            blocklist.loaded_len().unwrap_or(0)
+            "  {} will be blocked in total",
+            plural(blocklist.loaded_len().unwrap_or(0), "domain", "domains")
         ),
         Err(error) => match blocklist.loaded_len() {
             Some(loaded) => println!(
@@ -312,9 +330,10 @@ fn status(config_path: &Path) -> ExitCode {
     }
     match config.user_blocklist() {
         Some(path) => println!(
-            "Your own blocklist: {}{}",
+            "Your own blocklist: {}{}{}",
             path.display(),
-            exists_mark(path)
+            exists_mark(path),
+            unusable_mark(path)
         ),
         None => println!("Your own blocklist: no user_blocklist set in the configuration"),
     }
@@ -392,6 +411,20 @@ fn exists_mark(path: &Path) -> &'static str {
     }
 }
 
+/// Entries in a list file that can never match, which loading drops without a word.
+fn unusable_mark(path: &Path) -> String {
+    match std::fs::read_to_string(path)
+        .map(|text| phylode::policy::blocklist::unusable_entries(&text))
+    {
+        Ok(0) | Err(_) => String::new(),
+        Ok(count) => format!(
+            " (warning: {} can never match — wildcards, adblock rules and Unicode not written as \
+             xn-- are not supported)",
+            plural(count, "entry", "entries")
+        ),
+    }
+}
+
 /// How long since a list file was updated. The updater runs daily, so more than 3 days
 /// means it is broken and that has to be visible.
 fn age_mark(path: &Path) -> String {
@@ -439,6 +472,7 @@ fn diagnostics(config_path: &Path) -> ExitCode {
         user_blocklist_entries: None,
         events: Vec::new(),
         log: std::fs::read_to_string(install::SERVICE_LOG)
+            .map(|text| journal::printable(&text))
             .map_err(|error| format!("could not read {}: {error}", install::SERVICE_LOG)),
     };
 
@@ -458,6 +492,7 @@ fn diagnostics(config_path: &Path) -> ExitCode {
             else {
                 continue;
             };
+            let text = journal::printable(&text);
             facts.events.extend(text.lines().filter_map(|line| {
                 let mut fields = line.split('\t');
                 Some((fields.next()?.to_string(), fields.next()?.to_string()))
@@ -473,7 +508,7 @@ fn diagnostics(config_path: &Path) -> ExitCode {
 /// back to UTC, with a warning, when the system zone cannot be read.
 fn local_zone() -> LocalZone {
     LocalZone::system().unwrap_or_else(|error| {
-        eprintln!(
+        log_line!(
             "Warning: could not read this Mac's time zone, so journal dates are in UTC: {error}"
         );
         LocalZone::utc()
@@ -484,7 +519,7 @@ fn load_config(path: &Path) -> Option<Config> {
     match Config::load(path) {
         Ok(config) => Some(config),
         Err(error) => {
-            eprintln!(
+            log_line!(
                 "Could not use the configuration file {}: {error}",
                 path.display()
             );
@@ -494,6 +529,18 @@ fn load_config(path: &Path) -> Option<Config> {
 }
 
 fn serve(config_path: &Path) -> ExitCode {
+    // The service writes into folders the service account owns. As root it would follow a
+    // link that account planted there and write wherever it points (Apple's Secure Coding
+    // Guide, "Elevating Privileges Safely": run with the least privilege the work needs).
+    // launchd always starts it as _phylode.
+    if install::running_as_root() {
+        log_line!(
+            "Phylode does not run as root. `sudo phylode on` starts it as the _phylode account; \
+             to try it out, run it from your own account with a configuration that listens on a \
+             port above 1023."
+        );
+        return ExitCode::from(2);
+    }
     let Some(config) = load_config(config_path) else {
         return ExitCode::from(2);
     };
@@ -504,7 +551,7 @@ fn serve(config_path: &Path) -> ExitCode {
     {
         Ok(runtime) => runtime,
         Err(error) => {
-            eprintln!("Could not build the async runtime: {error}");
+            log_line!("Could not build the async runtime: {error}");
             return ExitCode::FAILURE;
         }
     };
@@ -512,7 +559,7 @@ fn serve(config_path: &Path) -> ExitCode {
     match runtime.block_on(run(config)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
-            eprintln!("{message}");
+            log_line!("{message}");
             ExitCode::FAILURE
         }
     }
@@ -530,13 +577,13 @@ async fn run(config: Config) -> Result<(), String> {
     let listener = match Listener::from_launchd() {
         Ok(listener) => {
             let (udp, tcp) = listener.counts();
-            eprintln!(
+            log_line!(
                 "Adopted launchd's sockets: {udp} UDP, {tcp} TCP (this process is unprivileged)"
             );
             listener
         }
         Err(reason) => {
-            eprintln!(
+            log_line!(
                 "Not started by launchd ({reason}); binding {:?} directly",
                 config.listen()
             );
@@ -557,20 +604,20 @@ async fn run(config: Config) -> Result<(), String> {
     ) {
         Ok(journal) => Some(journal),
         Err(error) => {
-            eprintln!(
+            log_line!(
                 "Warning: the query journal could not be opened; this run will not be journalled: {error}"
             );
             None
         }
     };
 
-    eprintln!(
+    log_line!(
         "Phylode serving on {:?}; {} (all encrypted, no downgrade), cache limit {}",
         config.listen(),
         plural(conductor.len(), "upstream", "upstreams"),
         config.cache_capacity()
     );
-    eprintln!(
+    log_line!(
         "Journalling to {}, kept {} days",
         config.journal_dir().display(),
         config.journal_retention_days()
@@ -604,7 +651,7 @@ async fn run(config: Config) -> Result<(), String> {
                 "at least one upstream recovered",
             )
         };
-        eprintln!("{detail}");
+        log_line!("{detail}");
         if let Some(journal) = upstream_journal.as_ref() {
             journal.event(kind, detail);
         }
@@ -615,10 +662,10 @@ async fn run(config: Config) -> Result<(), String> {
     // the process exists; it does nothing when the process is stuck but still alive.
     match listener.probe_target() {
         Some(target) => {
-            eprintln!("Self health check running; test queries go to {target}");
+            log_line!("Self health check running; test queries go to {target}");
             health::spawn(target, journal.clone());
         }
-        None => eprintln!(
+        None => log_line!(
             "Warning: no UDP listener, so this run has no self health check — \
              a hang that does not exit will go unnoticed"
         ),
@@ -626,6 +673,10 @@ async fn run(config: Config) -> Result<(), String> {
 
     let cache = Arc::new(Cache::new(config.cache_capacity(), config.stale_max_age()));
     let own_addresses = listener.local_ips();
+    let rebind_guard = RebindGuard::with_internal_domains(config.internal_domains())
+        .counting_as_inside(config.served_networks());
+    let shared_space = SharedAddressSpace::default();
+    spawn_attached_refresh(rebind_guard.clone(), shared_space.clone());
     let gatekeeper = Arc::new(
         Gatekeeper::new(
             allowlist,
@@ -634,14 +685,32 @@ async fn run(config: Config) -> Result<(), String> {
             conductor,
             journal,
             config.block_ttl(),
-            RebindGuard::with_internal_domains(config.internal_domains()),
+            rebind_guard,
         )
         .serving_on(own_addresses)
-        .answering(ServedNetworks::new(config.served_networks())),
+        .answering(ServedNetworks::new(config.served_networks(), shared_space)),
     );
     dns::serve(listener, gatekeeper)
         .await
         .map_err(|error| format!("Service stopped: {error}"))
+}
+
+/// How often the networks this Mac is on are re-read. A new prefix from the provider, or a
+/// move to a router that hands out the shared address space, is picked up within this long.
+const ATTACHED_REFRESH: Duration = Duration::from_secs(60);
+
+/// Background task: keeps the rebinding guard's idea of the home IPv6 network, and whether
+/// this Mac is on the shared address space, current. Starts immediately so the first queries
+/// are already judged against them.
+fn spawn_attached_refresh(guard: RebindGuard, shared_space: SharedAddressSpace) {
+    tokio::spawn(async move {
+        let mut ticks = tokio::time::interval(ATTACHED_REFRESH);
+        loop {
+            ticks.tick().await;
+            guard.refresh_attached();
+            shared_space.refresh();
+        }
+    });
 }
 
 /// How long to wait for the journal to flush after a stop signal. launchd waits 20 seconds
@@ -661,7 +730,7 @@ fn spawn_shutdown(journal: Option<Journal>) {
         let Some(reason) = wait_for_stop_signal().await else {
             return;
         };
-        eprintln!("Received {reason}; flushing the journal before exiting");
+        log_line!("Received {reason}; flushing the journal before exiting");
         if let Some(journal) = journal {
             journal.event(EventKind::Stopped, format!("received {reason}"));
             let flushed =
@@ -669,7 +738,7 @@ fn spawn_shutdown(journal: Option<Journal>) {
                     .await
                     .unwrap_or(false);
             if !flushed {
-                eprintln!(
+                log_line!(
                     "Warning: the journal did not finish writing within {} seconds; the last few \
                      records may be lost",
                     SHUTDOWN_FLUSH_TIMEOUT.as_secs()
@@ -688,7 +757,7 @@ async fn wait_for_stop_signal() -> Option<&'static str> {
     let mut terminate = match signal(SignalKind::terminate()) {
         Ok(stream) => stream,
         Err(error) => {
-            eprintln!(
+            log_line!(
                 "Warning: could not install the stop signal handler; the last few records may be \
                  lost on shutdown: {error}"
             );
@@ -721,13 +790,13 @@ fn spawn_archiver(config: Config, zone: LocalZone) {
                     .await;
             match result {
                 Ok(Ok(Some(path))) => {
-                    eprintln!("Archived last week's summary: {}", path.display());
+                    log_line!("Archived last week's summary: {}", path.display());
                 }
                 Ok(Ok(None)) => {}
                 Ok(Err(error)) => {
-                    eprintln!("Warning: could not archive last week's summary: {error}");
+                    log_line!("Warning: could not archive last week's summary: {error}");
                 }
-                Err(error) => eprintln!("Warning: the archiving task was interrupted: {error}"),
+                Err(error) => log_line!("Warning: the archiving task was interrupted: {error}"),
             }
             tokio::time::sleep(ARCHIVE_CHECK_INTERVAL).await;
         }
@@ -787,7 +856,7 @@ async fn reload_blocklist(blocklist: &Blocklist, config: &Config, journal: Optio
 
     let _ = tokio::task::spawn_blocking(move || match blocklist.load_all(&required, &optional) {
         Ok(count) => {
-            eprintln!(
+            log_line!(
                 "{}: {}",
                 install::BLOCKLIST_LOADED,
                 plural(count, "domain", "domains")
@@ -805,7 +874,7 @@ async fn reload_blocklist(blocklist: &Blocklist, config: &Config, journal: Optio
         // that did not happen.
         Err(error) => match blocklist.loaded_len() {
             Some(loaded) => {
-                eprintln!(
+                log_line!(
                     "Not every blocklist could be used: {error}. Still blocking with the lists \
                      already loaded ({}).",
                     plural(loaded, "domain", "domains")
@@ -815,7 +884,7 @@ async fn reload_blocklist(blocklist: &Blocklist, config: &Config, journal: Optio
                 }
             }
             None => {
-                eprintln!("Blocklist failed to load; allowing everything for now: {error}");
+                log_line!("Blocklist failed to load; allowing everything for now: {error}");
                 if let Some(journal) = journal.as_ref() {
                     journal.event(EventKind::BlocklistFailed, error.to_string());
                 }
@@ -831,15 +900,18 @@ async fn reload_allowlist(allowlist: &Allowlist, path: &Path, journal: Option<&J
     let journal = journal.cloned();
 
     let _ = tokio::task::spawn_blocking(move || match allowlist.load_from_file(&path) {
-        Ok(count) => eprintln!(
+        Ok(count) => log_line!(
             "Allowlist loaded: {} (plus {} hardcoded Apple rules)",
             plural(count, "entry", "entries"),
             Allowlist::hard_rules().len()
         ),
         Err(error) => {
-            eprintln!(
-                "Warning: the allowlist could not be read; only the hardcoded Apple rules \
-                 apply: {error}"
+            // A failed read leaves the entries already loaded in place; at start-up there are
+            // none yet.
+            log_line!(
+                "Warning: the allowlist could not be read, so the entries loaded before stay in \
+                 effect (none if the service just started) alongside the hardcoded Apple rules: \
+                 {error}"
             );
             if let Some(journal) = journal.as_ref() {
                 journal.event(EventKind::AllowlistFailed, error.to_string());

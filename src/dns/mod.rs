@@ -17,6 +17,9 @@ use std::time::Duration;
 
 use hickory_proto::rr::{RData, Record, RecordType as WireRecordType};
 
+/// The longest TTL handed to a device: one day; see [`Records::from_wire`].
+const MAX_ANSWER_TTL: u32 = 24 * 60 * 60;
+
 pub use exchange::{Checked, Exchange, ExchangeError, Signature};
 pub use launchd::LaunchdError;
 pub use probe::{ProbeError, self_probe};
@@ -62,17 +65,19 @@ impl Name {
         Self::from_wire(&wire)
     }
 
-    /// Builds from a wire-format name. Returns `None` for anything that does not convert back
-    /// to a valid domain — for instance a non-ASCII name sent as raw UTF-8 bytes (Apple devices
-    /// convert to `xn--` punycode first, so this is not normally reached).
+    /// Builds from a wire-format name. Returns `None` unless the name is already in the form
+    /// the upstream layer sends (letter case aside) — for instance a non-ASCII name sent as raw
+    /// bytes (Apple devices convert to `xn--` punycode first, so this is not normally reached).
     ///
-    /// What breaks if you change it: let such a name through and it travels to the upstream
-    /// layer escaped as a `\344…` string, fails to convert to a domain before sending, and is
-    /// counted as that upstream failing — two malformed packets would demote a healthy server.
+    /// What breaks if you change it: the upstream layer converts the name with IDNA before
+    /// sending, which deletes or folds some bytes (`doublecl\255ick.net` becomes
+    /// `doubleclick.net`). Accept a name that conversion changes and the lists judge one domain
+    /// while the upstream resolves another — any listed domain becomes reachable. A name that
+    /// does not convert at all would instead be counted as that upstream failing.
     fn from_wire(name: &hickory_proto::rr::Name) -> Option<Self> {
         let text = name.to_ascii();
-        hickory_proto::rr::Name::from_utf8(&text).ok()?;
-        Some(Self::parse(&text))
+        let sent = hickory_proto::rr::Name::from_utf8(&text).ok()?.to_ascii();
+        sent.eq_ignore_ascii_case(&text).then(|| Self::parse(&text))
     }
 }
 
@@ -175,6 +180,23 @@ impl Records {
         )
     }
 
+    /// Roughly how many bytes of memory this set occupies: each record's fixed size plus its
+    /// encoded length, which tracks the names and data it holds on the heap. A record that
+    /// cannot be encoded counts as unboundedly large.
+    ///
+    /// What breaks if you change it: counting the wire size alone undercounts an answer of
+    /// many small records several times over, and the cache's memory bound stops holding.
+    pub fn memory_estimate(&self) -> usize {
+        use hickory_proto::serialize::binary::BinEncodable;
+
+        self.0.iter().fold(0, |total, record| {
+            let encoded = record.to_bytes().map_or(usize::MAX, |bytes| bytes.len());
+            total
+                .saturating_add(std::mem::size_of::<Record>())
+                .saturating_add(encoded)
+        })
+    }
+
     /// Every address in this set a device might connect to: A/AAAA, plus the `ipv4hint` and
     /// `ipv6hint` of HTTPS/SVCB records (RFC 9460 §7.3 — Safari queries the HTTPS type first
     /// and connects straight to the hinted address). The rebinding defence uses this to see
@@ -211,21 +233,29 @@ impl Records {
             .collect()
     }
 
-    /// The names this set's CNAMEs point to, normalized exactly as query names are
-    /// ([`Name::from_wire`]: `xn--` punycode, lowercase, no trailing dot).
-    /// The gatekeeper matches these against the blocklist to catch CNAME cloaking: a
-    /// first-party-looking subdomain that actually resolves to a tracker.
+    /// Every other name this set sends a device to: CNAME targets, and the target name of
+    /// HTTPS/SVCB records (RFC 9460 §2.5 — with `ipv4hint`/`ipv6hint` a device can connect
+    /// to that endpoint without ever looking its name up). Normalized exactly as query names
+    /// are ([`Name::from_wire`]: `xn--` punycode, lowercase, no trailing dot).
+    /// The gatekeeper matches these against the blocklist to catch cloaking: a
+    /// first-party-looking subdomain that actually leads to a tracker.
     ///
-    /// What breaks if you change it: the library's `to_string` decodes punycode to Unicode,
-    /// which no blocklist entry is written in, so an internationalized tracker behind an alias
-    /// would pass.
-    pub fn cname_targets(&self) -> Vec<String> {
+    /// A target of `.` means "this same name" (RFC 9460 §2.5.2) and is left out.
+    ///
+    /// What breaks if you change it: miss a type and an alias of that type walks past the
+    /// blocklist. The library's `to_string` decodes punycode to Unicode, which no blocklist
+    /// entry is written in, so an internationalized tracker behind an alias would pass.
+    pub fn alias_targets(&self) -> Vec<String> {
         self.0
             .iter()
             .filter_map(|record| match &record.data {
-                RData::CNAME(target) => Name::from_wire(&target.0).map(|name| name.0),
+                RData::CNAME(target) => Some(&target.0),
+                RData::HTTPS(https) => Some(&https.0.target_name),
+                RData::SVCB(svcb) => Some(&svcb.target_name),
                 _ => None,
             })
+            .filter(|target| !target.is_root())
+            .filter_map(|target| Name::from_wire(target).map(|name| name.0))
             .collect()
     }
 
@@ -276,7 +306,39 @@ impl Records {
         Self(records)
     }
 
-    fn from_wire(records: Vec<Record>) -> Self {
+    /// Test only: an HTTPS (or, with `https` false, SVCB) record for `name` sending devices
+    /// to `target` (`.` for the name itself) with a public `ipv4hint` — the shape of
+    /// cloaking through service binding.
+    #[cfg(test)]
+    pub fn with_service_binding(name: &Name, target: &str, https: bool) -> Self {
+        use hickory_proto::rr::rdata::svcb::{IpHint, SVCB, SvcParamKey, SvcParamValue};
+        use hickory_proto::rr::rdata::{A, HTTPS};
+
+        let owner: hickory_proto::rr::Name =
+            format!("{name}.").parse().expect("test names should parse");
+        let hint = SvcParamValue::Ipv4Hint(IpHint(vec![A::new(203, 0, 113, 7)]));
+        let svcb = SVCB::new(
+            1,
+            target.parse().expect("test names should parse"),
+            vec![(SvcParamKey::Ipv4Hint, hint)],
+        );
+        let data = if https {
+            RData::HTTPS(HTTPS(svcb))
+        } else {
+            RData::SVCB(svcb)
+        };
+        Self(vec![Record::from_rdata(owner, 300, data)])
+    }
+
+    /// Takes an upstream's records, cutting any TTL above a day down to a day.
+    ///
+    /// What breaks if you change it: devices keep an answer for as long as its TTL says,
+    /// whatever happens here; a week-long TTL means a domain added to a list today stays
+    /// reachable on those devices for a week. A day matches the daily list update.
+    fn from_wire(mut records: Vec<Record>) -> Self {
+        for record in &mut records {
+            record.ttl = record.ttl.min(MAX_ANSWER_TTL);
+        }
         Self(records)
     }
 
@@ -380,6 +442,25 @@ mod tests {
         );
     }
 
+    /// Should change: a label carrying a byte that IDNA deletes or folds (soft hyphen 0xAD,
+    /// feminine ordinal 0xAA) is rejected, because the name sent upstream would be a different,
+    /// possibly listed, domain from the one the policy layer judged.
+    /// Should not change: the same domain in plain ASCII, any case, is accepted.
+    #[test]
+    fn a_name_that_would_reach_the_upstream_as_another_domain_is_rejected() {
+        for label in [&b"doublecl\xADick"[..], &b"doublecl\xAAick"[..]] {
+            let disguised =
+                hickory_proto::rr::Name::from_labels(vec![label, b"net".as_slice()]).unwrap();
+            assert_eq!(Name::from_wire(&disguised), None, "{disguised:?}");
+        }
+
+        let plain: hickory_proto::rr::Name = "DoubleClick.net.".parse().unwrap();
+        assert_eq!(
+            Name::from_wire(&plain).map(|name| name.as_str().to_string()),
+            Some("doubleclick.net".to_string())
+        );
+    }
+
     #[test]
     fn only_record_types_needing_distinct_handling_are_named() {
         assert_eq!(RecordType::from_wire(WireRecordType::A), RecordType::A);
@@ -433,8 +514,49 @@ mod tests {
             "1.2.3.4".parse().unwrap(),
         );
         assert_eq!(
-            records.cname_targets(),
+            records.alias_targets(),
             vec!["tracker.evil.net".to_string()]
+        );
+    }
+
+    fn service_binding(target: &str, https: bool) -> Records {
+        Records::with_service_binding(&Name::parse("shop.example.com"), target, https)
+    }
+
+    /// Should change: the endpoint an HTTPS or SVCB record points at is an alias target.
+    /// Should not change: a target of `.` (the record's own name) is not one.
+    #[test]
+    fn service_binding_targets_are_alias_targets() {
+        assert_eq!(
+            service_binding("Tracker.Evil.NET.", true).alias_targets(),
+            vec!["tracker.evil.net".to_string()]
+        );
+        assert_eq!(
+            service_binding("tracker.evil.net.", false).alias_targets(),
+            vec!["tracker.evil.net".to_string()]
+        );
+        assert!(service_binding(".", true).alias_targets().is_empty());
+    }
+
+    /// Should change: a TTL above a day is cut to a day.
+    /// Should not change: shorter TTLs pass through as given.
+    #[test]
+    fn an_answer_is_kept_by_devices_for_at_most_a_day() {
+        let records = |ttl: u32| {
+            let name: hickory_proto::rr::Name = "example.com.".parse().unwrap();
+            vec![Record::from_rdata(
+                name,
+                ttl,
+                RData::A(hickory_proto::rr::rdata::A::new(93, 184, 216, 34)),
+            )]
+        };
+        assert_eq!(
+            Records::from_wire(records(604_800)).min_ttl(),
+            Some(Duration::from_secs(86_400))
+        );
+        assert_eq!(
+            Records::from_wire(records(300)).min_ttl(),
+            Some(Duration::from_secs(300))
         );
     }
 
@@ -449,6 +571,6 @@ mod tests {
             "XN--FIQ228C.com",
             "1.2.3.4".parse().unwrap(),
         );
-        assert_eq!(records.cname_targets(), vec!["xn--fiq228c.com".to_string()]);
+        assert_eq!(records.alias_targets(), vec!["xn--fiq228c.com".to_string()]);
     }
 }

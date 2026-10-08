@@ -25,6 +25,11 @@ const DEFAULT_CACHE_CAPACITY: usize = 20_000;
 const DEFAULT_STALE_MAX_AGE: Duration = Duration::from_secs(12 * 60 * 60);
 const DEFAULT_JOURNAL_RETENTION_DAYS: u32 = 10;
 
+/// The longest the journal may be kept: ten years. What breaks if you change it: the date
+/// arithmetic that finds expired days cannot reach far beyond this, and a value it cannot
+/// handle stops the journal writer for good.
+const MAX_JOURNAL_RETENTION_DAYS: u32 = 3650;
+
 /// Why the configuration file cannot be used.
 ///
 /// What breaks if you change it: messages name the line and the setting, never what is written
@@ -77,6 +82,54 @@ pub enum UpstreamProtocol {
     Tls,
     /// DNS over HTTPS (RFC 8484).
     Https,
+}
+
+/// How much the daily lists block: one of HaGeZi's tiers, each with the Threat Intelligence
+/// Feeds on top. The list updater reads this setting and downloads the matching tier; the
+/// service only reports it.
+///
+/// What breaks if you change it: the names must match what `deploy/update-blocklists.sh`
+/// recognizes, or the updater falls back to `standard` while `status` says otherwise. There is
+/// deliberately no tier above `strict`: HaGeZi warns that Ultimate stops apps working, and
+/// keeping the network usable comes first.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Protection {
+    /// HaGeZi Multi NORMAL: for a network where nobody will unblock a site.
+    Relaxed,
+    /// HaGeZi Multi PRO, the tier HaGeZi recommends.
+    #[default]
+    Standard,
+    /// HaGeZi Multi PRO++: blocks more, occasionally a site someone needs.
+    Strict,
+}
+
+impl Protection {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "relaxed" => Some(Self::Relaxed),
+            "standard" => Some(Self::Standard),
+            "strict" => Some(Self::Strict),
+            _ => None,
+        }
+    }
+
+    /// The word written in the configuration file.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Relaxed => "relaxed",
+            Self::Standard => "standard",
+            Self::Strict => "strict",
+        }
+    }
+
+    /// The lists this tier downloads, as their maintainer names them.
+    pub fn lists(self) -> &'static str {
+        match self {
+            Self::Relaxed => "HaGeZi Multi NORMAL plus Threat Intelligence Feeds",
+            Self::Standard => "HaGeZi Multi PRO plus Threat Intelligence Feeds",
+            Self::Strict => "HaGeZi Multi PRO++ plus Threat Intelligence Feeds",
+        }
+    }
 }
 
 /// One upstream resolver. The address is always an IP; the hostname is only used to validate
@@ -195,9 +248,15 @@ pub struct Config {
     stale_max_age: Duration,
     internal_domains: Vec<String>,
     served_networks: Vec<IpNetwork>,
+    protection: Protection,
 }
 
 impl Config {
+    /// Which tier of lists the updater downloads; see [`Protection`].
+    pub fn protection(&self) -> Protection {
+        self.protection
+    }
+
     pub fn listen(&self) -> &[SocketAddr] {
         &self.listen
     }
@@ -276,6 +335,7 @@ impl Config {
         let mut stale_max_age = DEFAULT_STALE_MAX_AGE;
         let mut internal_domains = Vec::new();
         let mut served_networks = Vec::new();
+        let mut protection = Protection::default();
 
         for (index, raw) in text.lines().enumerate() {
             let line = index + 1;
@@ -298,7 +358,15 @@ impl Config {
 
             match key {
                 "listen" => listen.push(value.parse().map_err(|_| bad())?),
-                "upstream" => upstreams.push(Upstream::parse(value).ok_or_else(bad)?),
+                "upstream" => {
+                    let upstream = Upstream::parse(value).ok_or_else(bad)?;
+                    // A repeated line is not a second server: when it fails, every query waits
+                    // for it twice before the next real one is tried.
+                    if upstreams.contains(&upstream) {
+                        return Err(bad());
+                    }
+                    upstreams.push(upstream);
+                }
                 "blocklist" => blocklists.push(PathBuf::from(value)),
                 "allowlist" => allowlist = Some(PathBuf::from(value)),
                 "user_blocklist" => user_blocklist = Some(PathBuf::from(value)),
@@ -307,7 +375,11 @@ impl Config {
                 }
                 "journal_dir" => journal_dir = PathBuf::from(value),
                 "journal_retention_days" => {
-                    journal_retention_days = value.parse().map_err(|_| bad())?;
+                    journal_retention_days = value
+                        .parse()
+                        .ok()
+                        .filter(|days| *days <= MAX_JOURNAL_RETENTION_DAYS)
+                        .ok_or_else(bad)?;
                 }
                 "cache_capacity" => cache_capacity = value.parse().map_err(|_| bad())?,
                 "stale_max_age_secs" => {
@@ -327,6 +399,7 @@ impl Config {
                     }
                     served_networks.push(network);
                 }
+                "protection" => protection = Protection::parse(value).ok_or_else(bad)?,
                 _ => {
                     return Err(ConfigError::UnknownKey { line });
                 }
@@ -359,6 +432,7 @@ impl Config {
             stale_max_age,
             internal_domains,
             served_networks,
+            protection,
         })
     }
 }
@@ -390,6 +464,63 @@ mod tests {
         assert_eq!(config.block_ttl(), DEFAULT_BLOCK_TTL);
         assert_eq!(config.stale_max_age(), DEFAULT_STALE_MAX_AGE);
         assert_eq!(config.journal_retention_days(), 10);
+    }
+
+    /// Should change: a retention past ten years, and an upstream listed twice, are refused.
+    /// Should not change: ten years exactly, and two different upstreams, are accepted.
+    #[test]
+    fn retention_is_bounded_and_upstreams_are_not_repeated() {
+        let with = |extra: &str| Config::parse(&format!("{MINIMAL}\n{extra}"));
+        assert_eq!(
+            with("journal_retention_days = 3650")
+                .unwrap()
+                .journal_retention_days(),
+            3650
+        );
+        for days in ["3651", "4294967295"] {
+            assert!(matches!(
+                with(&format!("journal_retention_days = {days}")),
+                Err(ConfigError::BadValue { .. })
+            ));
+        }
+        assert!(matches!(
+            with(r#"upstream = "tls 1.1.1.1 cloudflare-dns.com""#),
+            Err(ConfigError::BadValue { line: 5, .. })
+        ));
+        assert_eq!(
+            with(r#"upstream = "https 9.9.9.9 dns.quad9.net""#)
+                .unwrap()
+                .upstreams()
+                .len(),
+            2
+        );
+    }
+
+    /// Should change: each of the three tiers is read from `protection`.
+    /// Should not change: without the line it is `standard`, today's lists, and any other word
+    /// is refused rather than quietly read as a tier.
+    #[test]
+    fn protection_is_one_of_three_tiers() {
+        assert_eq!(
+            Config::parse(MINIMAL).unwrap().protection(),
+            Protection::Standard
+        );
+        for (word, tier) in [
+            ("relaxed", Protection::Relaxed),
+            ("standard", Protection::Standard),
+            ("strict", Protection::Strict),
+        ] {
+            let text = format!("{MINIMAL}\nprotection = {word}");
+            assert_eq!(Config::parse(&text).unwrap().protection(), tier);
+            assert_eq!(tier.name(), word);
+        }
+        for word in ["ultimate", "Strict", ""] {
+            let text = format!("{MINIMAL}\nprotection = {word}");
+            assert!(
+                matches!(Config::parse(&text), Err(ConfigError::BadValue { .. })),
+                "{word:?}"
+            );
+        }
     }
 
     #[test]

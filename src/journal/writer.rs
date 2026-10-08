@@ -11,7 +11,7 @@ use std::io::{BufWriter, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -61,6 +61,14 @@ pub enum WriterError {
         #[source]
         source: std::io::Error,
     },
+    #[error(
+        "journal directory {path} can be read by other accounts and could not be restricted: {source}"
+    )]
+    OpenDirectory {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("could not start the journal writer thread: {source}")]
     SpawnThread {
         #[source]
@@ -72,13 +80,15 @@ pub enum WriterError {
 /// permissions or the path are wrong, and that has to be visible at startup.
 ///
 /// `dropped` is the count the answer path keeps of records it could not queue; the writer
-/// turns any increase into a "records dropped" event.
+/// turns any increase into a "records dropped" event. `queued` counts query records waiting
+/// in the channel; the writer takes one off for each it receives.
 pub fn spawn(
     receiver: Receiver<Entry>,
     directory: PathBuf,
     retention_days: u32,
     zone: LocalZone,
     dropped: Arc<AtomicU64>,
+    queued: Arc<AtomicUsize>,
 ) -> Result<(), WriterError> {
     std::fs::DirBuilder::new()
         .recursive(true)
@@ -88,12 +98,32 @@ pub fn spawn(
             path: directory.clone(),
             source,
         })?;
+    restrict(&directory).map_err(|source| WriterError::OpenDirectory {
+        path: directory.clone(),
+        source,
+    })?;
 
     std::thread::Builder::new()
         .name("phylode-journal".to_string())
-        .spawn(move || run(receiver, directory, retention_days, zone, dropped))
+        .spawn(move || run(receiver, directory, retention_days, zone, dropped, queued))
         .map(|_| ())
         .map_err(|source| WriterError::SpawnThread { source })
+}
+
+/// Takes away any permission beyond [`DIR_MODE`] from a directory that already existed:
+/// creating applies the mode only to a new directory.
+///
+/// What breaks if you change it: a `journal_dir` pointing at an existing open folder would
+/// show every account the journal's file names. When the service cannot tighten it (it does
+/// not own the folder), it runs without a journal rather than writing into the open.
+fn restrict(directory: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mode = std::fs::metadata(directory)?.permissions().mode() & 0o7777;
+    if mode & !DIR_MODE == 0 {
+        return Ok(());
+    }
+    std::fs::set_permissions(directory, std::fs::Permissions::from_mode(mode & DIR_MODE))
 }
 
 fn run(
@@ -102,6 +132,7 @@ fn run(
     retention_days: u32,
     zone: LocalZone,
     dropped: Arc<AtomicU64>,
+    queued: Arc<AtomicUsize>,
 ) {
     let mut state = State::new(directory, zone.clone(), dropped);
     let mut cleaner = Cleaner::new(retention_days, zone);
@@ -115,6 +146,9 @@ fn run(
                 let _ = done.send(());
             }
             Ok(entry) => {
+                if matches!(entry, Entry::Query(_)) {
+                    queued.fetch_sub(1, Ordering::Relaxed);
+                }
                 state.push(&entry);
                 if state.flush_due() {
                     state.flush();
@@ -489,6 +523,24 @@ mod tests {
             text.lines()
                 .all(|line| line.contains("\trecords-dropped\t"))
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Should change: an existing folder open to other accounts loses those permissions.
+    /// Should not change: a folder already tighter than 750 is left as it is.
+    #[test]
+    fn an_existing_open_journal_folder_is_restricted() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("phylode-restrict-{}", std::process::id()));
+        for (before, after) in [(0o777, 0o750), (0o755, 0o750), (0o700, 0o700)] {
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(before)).unwrap();
+            restrict(&dir).unwrap();
+            let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, after, "{before:o} became {mode:o}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

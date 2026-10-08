@@ -15,7 +15,8 @@
 /// them.
 ///
 /// Sources: RFC 6303 (private-address reverse lookups), RFC 7793 (100.64/10), RFC 6761 (localhost, invalid, test),
-/// RFC 6762 (local; and home, lan, corp from appendix G), RFC 8375 (home.arpa), and
+/// RFC 6762 (local; and home, lan, corp from appendix G), RFC 8375 (home.arpa), RFC 7686
+/// (onion), RFC 9476 (alt), RFC 9462 (resolver.arpa), and
 /// `internal`, which ICANN reserved for private networks.
 const LOCAL_ZONES: &[&str] = &[
     "local",
@@ -27,6 +28,11 @@ const LOCAL_ZONES: &[&str] = &[
     "home",
     "lan",
     "corp",
+    "onion",
+    "alt",
+    // Asked by devices looking for an encrypted resolver to switch to (DDR). RFC 9462 §6.1:
+    // a forwarder should not pass these on, or the device is offered the upstream's.
+    "resolver.arpa",
     // IPv4 reverse: 10/8, 127/8, 169.254/16, 192.168/16, 0/8, test networks, broadcast
     "10.in-addr.arpa",
     "127.in-addr.arpa",
@@ -52,6 +58,17 @@ const LOCAL_ZONES: &[&str] = &[
 ///
 /// Reverse lookups for 172.16/12 and 100.64/10 do not fall on label boundaries, so they are
 /// checked separately.
+/// Whether this is a bare host name with no domain, such as `nas` or `wpad`: a device asking
+/// for a machine on its own network before (or instead of) adding a search domain. No such
+/// host exists on the public internet; the root zone's own names are top-level domains,
+/// which are not looked up as hosts. The caller decides which lookups this applies to.
+///
+/// What breaks if you change it: matching more than one label stops whole domains resolving.
+pub fn is_bare_name(name: &str) -> bool {
+    let name = name.trim().trim_end_matches('.');
+    !name.is_empty() && !name.contains('.')
+}
+
 pub fn is_local(name: &str) -> bool {
     super::any_suffix(name, |rest| {
         LOCAL_ZONES.contains(&rest)
@@ -95,11 +112,24 @@ mod tests {
             "1.0.0.127.in-addr.arpa",
             "4.3.2.1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.e.f.ip6.arpa",
             "HOME.ARPA.",
+            "duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion",
+            "wallet.alt",
+            "_dns.resolver.arpa",
         ] {
             assert!(
                 is_local(name),
                 "{name} should be answered locally, not sent upstream"
             );
+        }
+    }
+
+    #[test]
+    fn a_bare_name_has_no_dot() {
+        for name in ["nas", "wpad", "printer.", "NAS"] {
+            assert!(is_bare_name(name), "{name}");
+        }
+        for name in ["", ".", "nas.lan", "example.com"] {
+            assert!(!is_bare_name(name), "{name}");
         }
     }
 
@@ -111,6 +141,8 @@ mod tests {
             "example.com",
             "localhost.example.com",
             "home.example.com",
+            "onion.example.com",
+            "alt.example.com",
             "8.8.8.8.in-addr.arpa",
             "1.1.15.172.in-addr.arpa",
             "1.1.32.172.in-addr.arpa",

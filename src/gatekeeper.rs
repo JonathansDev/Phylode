@@ -15,7 +15,8 @@ use crate::dns::{Answer, Query, RecordType, Responder, Response, Signature};
 use crate::health;
 use crate::journal::{Disposition, EventKind, Journal, Record, USER_ALLOWED};
 use crate::policy::{
-    self, Admit, Allowlist, Blocklist, RateLimit, RebindGuard, Rebinding, ServedNetworks, Verdict,
+    self, Admit, Allowlist, Blocklist, RateLimit, RebindGuard, Rebinding, ServedNetworks,
+    SharedAddressSpace, Verdict,
 };
 use crate::upstream::{Conductor, Outcome};
 
@@ -88,7 +89,7 @@ impl Gatekeeper {
             rebind_guard,
             rate_limit: RateLimit::new(),
             apple_rate_limit: RateLimit::new(),
-            served: ServedNetworks::new(&[]),
+            served: ServedNetworks::new(&[], SharedAddressSpace::default()),
             own_addresses: Vec::new(),
         }
     }
@@ -96,14 +97,9 @@ impl Gatekeeper {
     async fn forward(&self, query: &Query, write: CacheWrite) -> (Response, Disposition) {
         // A fresh cache entry is returned directly. A stale one is held back — it is only
         // used if every upstream really is down.
-        //
-        // Everything in the cache has already passed the rebinding check (failures never
-        // get cached), so it is not re-checked here.
-        // What breaks if you change it: after removing an internal-domain exception, answers
-        // already in the cache are still served, for as long as their TTL lasts.
         let stale = match self.cache.get(query) {
-            Hit::Fresh(cached) => return (response_of(cached), disposition_for(write)),
-            Hit::Stale(cached) => Some(response_of(cached)),
+            Hit::Fresh(cached) => return self.serve_cached(query, cached, write),
+            Hit::Stale(cached) => Some(cached),
             Hit::Miss => None,
         };
 
@@ -115,16 +111,55 @@ impl Gatekeeper {
             // Privacy). Carry on with a stale answer if there is one, and only fail if there
             // is not — this is what product principle 1 looks like in code.
             Outcome::AllDown => match stale {
-                Some(response) => (response, disposition_for(write)),
+                Some(cached) => self.serve_cached(query, cached, write),
                 None => (Response::Failure, Disposition::Failed),
             },
             // The in-flight limit is full: same fallback as every upstream being down, but
             // the journal has to say that the gatekeeper itself was saturated.
             Outcome::Busy => match stale {
-                Some(response) => (response, disposition_for(write)),
+                Some(cached) => self.serve_cached(query, cached, write),
                 None => (Response::Failure, Disposition::Overloaded),
             },
         }
+    }
+
+    /// A cached answer, judged by the rebinding defence against the network as it is now.
+    ///
+    /// What breaks if you change it: the check made when the answer was cached is not enough.
+    /// The home's IPv6 prefix changes without notice, and an internal-domain exception can be
+    /// removed; an answer that pointed outside then may point inside, and would be served for
+    /// the rest of its TTL.
+    fn serve_cached(
+        &self,
+        query: &Query,
+        cached: Cached,
+        write: CacheWrite,
+    ) -> (Response, Disposition) {
+        if let Cached::Records(records) = &cached
+            && self.points_inward(query, records)
+        {
+            return self.discarded_inward();
+        }
+        (response_of(cached), disposition_for(write))
+    }
+
+    /// Whether the rebinding defence rejects these records for this name.
+    fn points_inward(&self, query: &Query, records: &crate::dns::Records) -> bool {
+        self.rebind_guard
+            .inspect(query.name().as_str(), &records.addresses())
+            == Rebinding::Blocked
+    }
+
+    /// What a device gets in place of an answer pointing into the local network: NOERROR with
+    /// an SOA rather than "no such domain", because the name does exist and we are only not
+    /// handing over that answer. The SOA is required; without it devices retry endlessly.
+    fn discarded_inward(&self) -> (Response, Disposition) {
+        (
+            Response::NoRecords {
+                ttl: self.block_ttl,
+            },
+            Disposition::Rebind,
+        )
     }
 
     /// Translates an upstream answer into what goes back to the device, deciding on the way
@@ -133,9 +168,15 @@ impl Gatekeeper {
     /// Negative answers (name does not exist, no records of that type) are cached too;
     /// SERVFAIL is not ([`Cached`] has no variant for it).
     ///
-    /// Answers whose signatures the upstream flagged are served as usual (report-only mode)
-    /// but **never cached**: when this later becomes enforcing, stale answers must not keep
-    /// being served.
+    /// An answer whose signature failed upstream is refused with SERVFAIL, as Cloudflare's
+    /// 1.1.1.1 refuses it (Extended DNS Error 6, "DNSSEC Bogus") — unless the user allowed the
+    /// domain, so a wrongly signed
+    /// site can be let through at once. Either way it is **never cached**, so taking the domain
+    /// off the allowlist takes effect immediately.
+    ///
+    /// What breaks if you change it: serving the answer hands every device whatever an
+    /// attacker between the upstream and that domain's servers forged — the upstream's
+    /// signature check is the only cryptographic check these answers get.
     fn deliver(
         &self,
         query: &Query,
@@ -143,7 +184,10 @@ impl Gatekeeper {
         write: CacheWrite,
         signature: Signature,
     ) -> (Response, Disposition) {
-        let disposition = disposition_with(write, signature);
+        if signature == Signature::Bogus && !self.allowlist.allows(query.name().as_str()) {
+            return (Response::Failure, Disposition::DnssecBogus);
+        }
+        let disposition = disposition_for(write);
         let cacheable = write == CacheWrite::Allowed && signature == Signature::NotFlagged;
         match answer {
             Answer::Records(records) => {
@@ -151,20 +195,8 @@ impl Gatekeeper {
                 // discarded whole. **Never cached**, for the same reason as a fail-open
                 // allow — cached, the domain would keep getting the discarded result for the
                 // cache lifetime even after the exception is configured.
-                if self
-                    .rebind_guard
-                    .inspect(query.name().as_str(), &records.addresses())
-                    == Rebinding::Blocked
-                {
-                    // Return NOERROR with an SOA rather than "no such domain": the name does
-                    // exist, we are just not handing over that answer. The SOA is required,
-                    // and without it devices retry endlessly.
-                    return (
-                        Response::NoRecords {
-                            ttl: self.block_ttl,
-                        },
-                        Disposition::Rebind,
-                    );
+                if self.points_inward(query, &records) {
+                    return self.discarded_inward();
                 }
                 if cacheable {
                     self.cache
@@ -192,10 +224,10 @@ impl Gatekeeper {
         }
     }
 
-    /// The first CNAME target in an answer that is on the blocklist and has not been allowed
+    /// The first alias target in an answer that is on the blocklist and has not been allowed
     /// by the user.
     fn cloaked_target(&self, records: &crate::dns::Records) -> Option<String> {
-        records.cname_targets().into_iter().find(|target| {
+        records.alias_targets().into_iter().find(|target| {
             self.blocklist.lookup(target) == Verdict::Blocked && !self.allowlist.allows(target)
         })
     }
@@ -277,7 +309,9 @@ fn reason_for(disposition: Disposition, from_caller: Cow<'static, str>) -> Cow<'
         Disposition::ServFail => {
             "upstream returned a failure (usually that domain's own name servers)"
         }
-        Disposition::DnssecBogus => "signature failed to validate; allowed and recorded per config",
+        Disposition::DnssecBogus => {
+            "signature failed to validate upstream; refused (phylode allow lets this domain through)"
+        }
         Disposition::Blocked
         | Disposition::Allowed
         | Disposition::FailOpen
@@ -296,17 +330,9 @@ fn response_of(cached: Cached) -> Response {
     }
 }
 
-/// Which category an allowed answer is journalled as. A fail-open allow wins: item 6 of the
-/// weekly summary ("was there a window with no protection?") depends on it, and if it gets
-/// overwritten that window disappears silently.
-fn disposition_with(write: CacheWrite, signature: Signature) -> Disposition {
-    match (write, signature) {
-        (CacheWrite::Forbidden, _) => Disposition::FailOpen,
-        (CacheWrite::Allowed, Signature::Bogus) => Disposition::DnssecBogus,
-        (CacheWrite::Allowed, Signature::NotFlagged) => Disposition::Allowed,
-    }
-}
-
+/// Which category an answer handed to the device is journalled as. A fail-open allow must
+/// stay fail-open: item 6 of the weekly summary ("was there a window with no protection?")
+/// depends on it, and if it gets overwritten that window disappears silently.
 fn disposition_for(write: CacheWrite) -> Disposition {
     match write {
         CacheWrite::Allowed => Disposition::Allowed,
@@ -326,6 +352,10 @@ fn record_type_name(record_type: RecordType) -> Cow<'static, str> {
 
 impl Responder for Gatekeeper {
     async fn respond(&self, query: &Query, client: IpAddr) -> Response {
+        // A device reaching an IPv6 socket over IPv4 arrives as `::ffff:a.b.c.d`. Judged as
+        // written, it would get a second rate allowance and loopback would lose its exemption.
+        let client = client.to_canonical();
+
         // The own-probe check below comes first on purpose: a probe from this Mac's own
         // address must be answered even when that address is outside the served networks, or
         // the health check restarts a healthy service.
@@ -355,8 +385,15 @@ impl Responder for Gatekeeper {
         // Names that only mean something inside the network are answered locally with "does
         // not exist" rather than sent upstream: leaking local hostnames and private
         // address reverse lookups would violate product principle 3. Domains configured as
-        // internal exceptions are forwarded as usual.
-        if policy::local_zone::is_local(query.name().as_str())
+        // internal exceptions are forwarded as usual. A bare host name is local only for the
+        // lookups that find a host: no public name has an address without a dot, while a
+        // validating device may still ask for a top-level domain's other records.
+        let bare_host = policy::local_zone::is_bare_name(query.name().as_str())
+            && matches!(
+                query.record_type(),
+                RecordType::A | RecordType::Aaaa | RecordType::Https
+            );
+        if (bare_host || policy::local_zone::is_local(query.name().as_str()))
             && !self.rebind_guard.is_internal_domain(query.name().as_str())
         {
             self.log(
@@ -424,7 +461,7 @@ impl Responder for Gatekeeper {
     }
 
     fn admits(&self, client: IpAddr) -> bool {
-        self.admit(client, false)
+        self.admit(client.to_canonical(), false)
     }
 }
 
@@ -679,6 +716,23 @@ mod tests {
                 "{name} should still be forwarded"
             );
         }
+        // A bare host name: local for the lookups that find a host, forwarded for the rest.
+        for record_type in [RecordType::A, RecordType::Aaaa, RecordType::Https] {
+            assert!(
+                matches!(
+                    gatekeeper
+                        .respond(&Query::new(Name::parse("nas"), record_type), device)
+                        .await,
+                    Response::NotFound { .. }
+                ),
+                "nas {record_type:?} should be answered locally"
+            );
+        }
+        let ns = Query::new(Name::parse("com"), RecordType::Other(2));
+        assert!(matches!(
+            gatekeeper.respond(&ns, device).await,
+            Response::Failure
+        ));
         assert_eq!(Disposition::Local.as_str(), "local");
     }
 
@@ -734,6 +788,73 @@ mod tests {
         );
     }
 
+    /// Should change: a device's IPv4 address written as IPv6 (`::ffff:a.b.c.d`) shares that
+    /// address's rate allowance, and mapped loopback keeps loopback's exemption.
+    /// Should not change: a different device still has its own allowance.
+    #[tokio::test]
+    async fn an_ipv4_address_written_as_ipv6_is_the_same_device() {
+        let blocklist = Blocklist::new();
+        blocklist.load_from_str("ads.example.com\n");
+        let (gatekeeper, _) = parts(blocklist);
+        let blocked = query("ads.example.com");
+        let device: IpAddr = "192.168.0.20".parse().unwrap();
+        for _ in 0..crate::policy::ratelimit::MAX_PER_WINDOW {
+            gatekeeper.respond(&blocked, device).await;
+        }
+        let mapped: IpAddr = "::ffff:192.168.0.20".parse().unwrap();
+        assert!(matches!(
+            gatekeeper.respond(&blocked, mapped).await,
+            Response::Ignored
+        ));
+        assert!(!gatekeeper.admits(mapped));
+        let other: IpAddr = "192.168.0.21".parse().unwrap();
+        assert!(matches!(
+            gatekeeper.respond(&blocked, other).await,
+            Response::Blocked { .. }
+        ));
+
+        let mapped_loopback: IpAddr = "::ffff:127.0.0.1".parse().unwrap();
+        for _ in 0..=crate::policy::ratelimit::MAX_PER_WINDOW {
+            gatekeeper.respond(&blocked, mapped_loopback).await;
+        }
+        assert!(matches!(
+            gatekeeper.respond(&blocked, mapped_loopback).await,
+            Response::Blocked { .. }
+        ));
+    }
+
+    /// Should change: an HTTPS or SVCB record sending devices to a blocklisted endpoint is
+    /// blocked, as a CNAME to it is.
+    /// Should not change: a record whose endpoint is the name itself (`.`) answers as usual.
+    #[tokio::test]
+    async fn a_service_binding_to_a_blocklisted_endpoint_is_blocked() {
+        let blocklist = Blocklist::new();
+        blocklist.load_from_str("evil.net\n");
+        let (gatekeeper, cache) = parts(blocklist);
+        let device: IpAddr = "192.168.0.20".parse().unwrap();
+        for (name, target, https, blocked) in [
+            ("shop.example.com", "tracker.evil.net.", true, true),
+            ("api.example.com", "tracker.evil.net.", false, true),
+            ("www.example.com", ".", true, false),
+        ] {
+            let asked = Query::new(crate::dns::Name::parse(name), RecordType::Https);
+            cache.insert(
+                asked.clone(),
+                Cached::Records(crate::dns::Records::with_service_binding(
+                    asked.name(),
+                    target,
+                    https,
+                )),
+            );
+            let response = gatekeeper.respond(&asked, device).await;
+            assert_eq!(
+                matches!(response, Response::Blocked { .. }),
+                blocked,
+                "{name} -> {target}"
+            );
+        }
+    }
+
     /// Should change: an alias pointing at a listed internationalized domain is blocked, as a
     /// direct query for that domain is.
     #[tokio::test]
@@ -762,6 +883,43 @@ mod tests {
         assert!(matches!(
             gatekeeper.respond(&cloaked, device).await,
             Response::Blocked { .. }
+        ));
+    }
+
+    /// Should change: a cached answer that points into the home network as it is now — here
+    /// after the provider renumbered the home onto that prefix — is discarded like a fresh one.
+    /// Should not change: a cached answer pointing outside is still served from the cache.
+    #[tokio::test]
+    async fn a_cached_answer_is_judged_against_the_network_as_it_is_now() {
+        let blocklist = Blocklist::new();
+        blocklist.load_from_str("ads.example.com\n");
+        let guard = RebindGuard::new();
+        let (gatekeeper, cache) = parts_full(blocklist, None, guard.clone());
+        let device: IpAddr = "192.168.0.20".parse().unwrap();
+        for (name, address) in [
+            ("evil.example.com", "2001:db8:b::42"),
+            ("fine.example.com", "2001:db8:c::42"),
+        ] {
+            let q = Query::new(Name::parse(name), RecordType::Aaaa);
+            let records = crate::dns::Records::from_addresses(
+                q.name(),
+                Duration::from_secs(300),
+                &[ip(address)],
+            );
+            cache.insert(q, Cached::Records(records));
+        }
+
+        guard.attach("2001:db8:b::/64".parse().unwrap());
+
+        let evil = Query::new(Name::parse("evil.example.com"), RecordType::Aaaa);
+        assert!(matches!(
+            gatekeeper.respond(&evil, device).await,
+            Response::NoRecords { .. }
+        ));
+        let fine = Query::new(Name::parse("fine.example.com"), RecordType::Aaaa);
+        assert!(matches!(
+            gatekeeper.respond(&fine, device).await,
+            Response::Answer(_)
         ));
     }
 
@@ -886,6 +1044,48 @@ mod tests {
         let records =
             crate::dns::Records::from_addresses(q.name(), Duration::from_secs(300), addresses);
         (q, Answer::Records(records))
+    }
+
+    /// Should change: an answer whose signature failed upstream is refused with SERVFAIL, as
+    /// Cloudflare's 1.1.1.1 refuses it, and journalled as such.
+    /// Should not change: a domain the user allowed still gets its answer, so a wrongly signed
+    /// site can be let through at once; neither is cached, and a clean answer is served.
+    #[test]
+    fn an_answer_that_failed_its_signature_is_refused_unless_allowed() {
+        let config =
+            Config::parse("listen = 127.0.0.1:5353\nupstream = tls 1.1.1.1 cloudflare-dns.com\n")
+                .unwrap();
+        let allowlist = Allowlist::new();
+        let cache = Arc::new(Cache::new(100, Duration::from_secs(60 * 60)));
+        let gatekeeper = Gatekeeper::new(
+            allowlist.clone(),
+            Blocklist::new(),
+            Arc::clone(&cache),
+            Arc::new(Conductor::new(config.upstreams()).unwrap()),
+            None,
+            Duration::from_secs(2),
+            RebindGuard::new(),
+        );
+        allowlist.load_from_str("allowed.example.com\n");
+
+        let (q, answer) = upstream_answer("forged.example.com", &[ip("203.0.113.9")]);
+        let (response, disposition) =
+            gatekeeper.deliver(&q, answer, CacheWrite::Allowed, Signature::Bogus);
+        assert!(matches!(response, Response::Failure));
+        assert_eq!(disposition, Disposition::DnssecBogus);
+
+        let (q, answer) = upstream_answer("allowed.example.com", &[ip("203.0.113.9")]);
+        let (response, disposition) =
+            gatekeeper.deliver(&q, answer, CacheWrite::Allowed, Signature::Bogus);
+        assert!(matches!(response, Response::Answer(_)));
+        assert_eq!(disposition, Disposition::Allowed);
+        assert_eq!(cache.len(), 0);
+
+        let (q, answer) = upstream_answer("clean.example.com", &[ip("203.0.113.9")]);
+        let (response, _) =
+            gatekeeper.deliver(&q, answer, CacheWrite::Allowed, Signature::NotFlagged);
+        assert!(matches!(response, Response::Answer(_)));
+        assert_eq!(cache.len(), 1);
     }
 
     #[test]
@@ -1079,23 +1279,23 @@ mod tests {
         }
     }
 
-    /// Should change: an answer with a flagged signature is journalled as dnssec-bogus.
-    /// Should not change: a fail-open allow is still journalled as fail-open.
+    /// Should change: while the blocklist is unavailable, an answer whose signature failed is
+    /// still refused, and journalled as dnssec-bogus rather than as let through.
+    /// Should not change: a clean answer in that window is still journalled as fail-open.
     #[test]
-    fn a_bogus_signature_is_served_as_usual_but_categorized_differently() {
-        assert_eq!(
-            disposition_with(CacheWrite::Allowed, Signature::Bogus),
-            Disposition::DnssecBogus
-        );
-        assert_eq!(
-            disposition_with(CacheWrite::Allowed, Signature::NotFlagged),
-            Disposition::Allowed
-        );
-        assert_eq!(
-            disposition_with(CacheWrite::Forbidden, Signature::Bogus),
-            Disposition::FailOpen,
-            "a window with no protection must not be overwritten"
-        );
+    fn a_failed_signature_is_refused_even_while_the_list_is_unavailable() {
+        let (gatekeeper, cache) = parts(Blocklist::new());
+        let (q, answer) = upstream_answer("forged.example.com", &[ip("203.0.113.9")]);
+        let (response, disposition) =
+            gatekeeper.deliver(&q, answer, CacheWrite::Forbidden, Signature::Bogus);
+        assert!(matches!(response, Response::Failure));
+        assert_eq!(disposition, Disposition::DnssecBogus);
+
+        let (q, answer) = upstream_answer("clean.example.com", &[ip("203.0.113.9")]);
+        let (_, disposition) =
+            gatekeeper.deliver(&q, answer, CacheWrite::Forbidden, Signature::NotFlagged);
+        assert_eq!(disposition, Disposition::FailOpen);
+        assert_eq!(cache.len(), 0);
     }
 
     /// Should change: with the upstream slots full and nothing cached, the query fails and is

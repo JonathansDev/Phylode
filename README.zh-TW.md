@@ -22,6 +22,18 @@ Phylode 使用 [HaGeZi](https://github.com/hagezi/dns-blocklists) 維護的兩�
 兩份合併、去除重複後約涵蓋 100 萬個網域。你的 Mac 每天 04:17 會下載這兩份名單，確認新版完整之後
 才換上，並保留上一版。名單不在這個 repo 裡；HaGeZi 以 GPL-3.0 授權發布。
 
+想擋少一點或多一點，在 `/usr/local/etc/phylode.conf` 改 `protection`，再執行一次
+`sudo phylode install`：
+
+| 設定 | 第一份名單 | 適合 |
+|---|---|---|
+| `relaxed`（寬鬆） | Multi NORMAL | 家裡沒有人會解除誤擋的網站 |
+| `standard`（標準，預設） | Multi PRO | 大多數的網路 |
+| `strict`（嚴格） | Multi PRO++ | 有人會用 `phylode allow` 修正偶爾的誤擋 |
+
+三種都搭配同一份威脅情資。HaGeZi 最嚴格的 Ultimate 不提供，因為 HaGeZi 自己說它會讓 App 無法正常
+運作。
+
 有些服務無論名單怎麼寫都不會被封鎖：Apple 裝置用來尋找 Wi-Fi 登入頁面的 `captive.apple.com`，
 以及 Apple 的推播通知和私密轉送服務。
 
@@ -64,9 +76,11 @@ Mac 也改用 Phylode，最後顯示你的 Mac 在網路上的位址，下一步
 [網路設定說明](docs/network-setup.zh-TW.md)會逐步帶你完成每個步驟、確認是否生效，以及無法變更
 路由器設定時如何逐台設定裝置。
 
-Phylode 只回應家用與辦公室網路常用的私有位址範圍（10.x、172.16–31.x、192.168.x、100.64–127.x、
-169.254.x，以及 IPv6 的 `fc00::/7` 和 `fe80::/10`），不回應其他任何來源。如果你的網路使用公用
-位址，在 `/usr/local/etc/phylode.conf` 加一行 `serve_network`，再執行一次 `sudo phylode install`。
+Phylode 只回應家用與辦公室網路常用的私有位址範圍（10.x、172.16–31.x、192.168.x、169.254.x，
+以及 IPv6 的 `fc00::/7` 和 `fe80::/10`），不回應其他任何來源。100.64–127.x 只在這台 Mac 自己也
+拿到這段位址時才回應（有些路由器會發這段位址）；Tailscale 這類 VPN 也用這段，VPN 上的其他裝置
+預設不回應。如果你的網路使用公用位址，或想讓 VPN 上的裝置也使用 Phylode，在
+`/usr/local/etc/phylode.conf` 加一行 `serve_network`，再執行一次 `sudo phylode install`。
 
 ## 允許或封鎖網站
 
@@ -91,8 +105,8 @@ phylode block example.com
 
 ## 關閉或解除安裝 Phylode
 
-- `sudo phylode off` 讓你的 Mac 的 DNS 改回自動取得。在你變更路由器設定之前，其他裝置會繼續使用
-  Phylode。
+- `sudo phylode off` 把你的 Mac 的 DNS 改回 `phylode on` 之前的設定。在你變更路由器設定之前，其他
+  裝置會繼續使用 Phylode。
 - `sudo phylode uninstall` 會關閉並移除 Phylode。你的設定、名單和記錄會留在 Mac 上。
 
 ## 遇到問題時
@@ -110,12 +124,16 @@ phylode block example.com
   （RFC 8310 Strict Privacy，也是 Apple 的預設做法）。所有上游伺服器都無法連線時，改用最近的
   查詢結果回應。
 - **記錄只留在你的 Mac。** 查詢記錄保留 10 天，每週摘要保留 12 週；每天的查詢記錄最多
-  200 MB，不會把硬碟塞滿。不會傳送到任何地方，也沒有遠端存取。
+  200 MB，不會把硬碟塞滿。這台 Mac 上的每個管理員帳號都讀得到，標準帳號讀不到。不會傳送到任何地方，
+  也沒有遠端存取。
 - **允許立即生效。** 裝置只會記住封鎖結果 2 秒。
 - **不把裝置推向其他 DNS 伺服器。** Phylode 絕不回覆 REFUSED，因為這會讓裝置改用其他伺服器而不再
   被過濾。查詢次數過多的裝置，或不在服務範圍內的來源，完全收不到回應。
 - **區域網路保持私密。** 指回你網路內部的回應會被捨棄（防 DNS rebinding），只存在於內部網路的
-  名稱絕不會送出去，藏在無害別名後面的追蹤器（CNAME 偽裝）也會被封鎖。
+  名稱絕不會送出去，藏在無害別名後面的追蹤器（CNAME 偽裝，或指向別處的 HTTPS 記錄）也會被封鎖。
+  「你的網路」指私人位址範圍、`serve_network` 寫的網段，以及你的 Mac 所在的 IPv6 網段，跟 Apple
+  對區域網路的定義相同。如果你自己的網域名稱指向家裡的裝置（例如 NAS 的遠端連線名稱），每週摘要
+  會列出它；在 `/usr/local/etc/phylode.conf` 加一行 `internal_domain` 即可。
 - **自行維持運作。** Phylode 每 10 秒確認一次自己仍在回應，沒有回應就重新啟動。停止回應的上游
   伺服器會再次嘗試，恢復後自動重新使用。
 - **以最少的權限執行。** Phylode 以自己專屬的帳號執行，不是 root；53 埠由 macOS 開啟後再交給它。
@@ -123,7 +141,7 @@ phylode block example.com
 ## 開發狀態
 
 Phylode 已經能正常運作、每天都在使用，但還沒有正式版本：`main` 就是目前的版本。程式約 11,000 行
-Rust，直接依賴 9 個套件（`Cargo.lock` 共 181 個），測試 224 則。四個入口——裝置送來的封包、上游
+Rust，直接依賴 9 個套件（`Cargo.lock` 共 181 個），測試 262 則。四個入口——裝置送來的封包、上游
 回來的封包、封鎖名單的解析、設定檔的解析——由 GitHub Actions 工作流程進行模糊測試。
 
 接下來：由 Phylode 自己驗證收到的封包（目前由 DNS 函式庫負責）、macOS 沙箱設定，以及可選擇

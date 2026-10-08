@@ -7,7 +7,7 @@
 
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::os::unix::fs::{PermissionsExt, chown};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, chown, lchown};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -27,15 +27,27 @@ const UPDATE_LABEL: &str = "com.Phylode.blocklist-update";
 const GATEKEEPER_PLIST_PATH: &str = "/Library/LaunchDaemons/com.Phylode.gatekeeper.plist";
 const UPDATE_PLIST_PATH: &str = "/Library/LaunchDaemons/com.Phylode.blocklist-update.plist";
 const UPDATE_SCRIPT_PATH: &str = "/usr/local/libexec/phylode-update-lists";
+const NEWSYSLOG_PATH: &str = "/etc/newsyslog.d/phylode.conf";
 const BINARY_PATH: &str = "/usr/local/bin/phylode";
 const ETC_DIR: &str = "/usr/local/etc/phylode";
 const LISTS_DIR: &str = "/usr/local/etc/phylode/lists";
 const LOG_DIR: &str = "/var/log/phylode";
+/// The logs launchd writes for the two jobs (`StandardOutPath`, `StandardErrorPath`), which
+/// newsyslog rotates as root. Created by `install` and handed to the service account.
+const SERVICE_LOGS: [&str; 3] = [
+    SERVICE_LOG,
+    "/var/log/phylode/stdout.log",
+    "/var/log/phylode/update.log",
+];
+/// The default `journal_dir` in `deploy/phylode.conf`; the only folder under [`LOG_DIR`] the
+/// service account can write in.
+const JOURNAL_DIR: &str = "/var/log/phylode/queries";
 
 const GATEKEEPER_PLIST: &str = include_str!("../../deploy/com.Phylode.gatekeeper.plist");
 const UPDATE_PLIST: &str = include_str!("../../deploy/com.Phylode.blocklist-update.plist");
 const UPDATE_SCRIPT: &str = include_str!("../../deploy/update-blocklists.sh");
 const DEFAULT_CONFIG: &str = include_str!("../../deploy/phylode.conf");
+const NEWSYSLOG_CONFIG: &str = include_str!("../../deploy/phylode.newsyslog.conf");
 
 /// How long `install` waits for the first list download before starting the service anyway.
 /// Both lists normally arrive in a few seconds; a slow network should not block installing.
@@ -44,6 +56,9 @@ const LIST_WAIT: Duration = Duration::from_secs(120);
 const ANSWER_WAIT: Duration = Duration::from_secs(15);
 /// How long `install` waits for the service to finish loading the lists after it answers.
 const LOAD_WAIT: Duration = Duration::from_secs(60);
+/// How long `install` and `uninstall` wait for launchd to unload a job. launchd gives a job
+/// 20 seconds to exit after SIGTERM (`ExitTimeOut`), so this allows for that.
+const BOOTOUT_WAIT: Duration = Duration::from_secs(25);
 
 /// The line the service writes to its log once the blocklist is in memory. `install` watches
 /// for it. What breaks if you change it: the service prints this constant, so the two stay in
@@ -76,7 +91,7 @@ pub enum InstallError {
         source: std::io::Error,
     },
     #[error(
-        "every system account ID below 500 is taken, so the {SERVICE_USER} account cannot be \
+        "every system account ID from 400 to 499 is taken, so the {SERVICE_USER} account cannot be \
          created; create it by hand with dscl and run install again"
     )]
     NoFreeId,
@@ -96,11 +111,22 @@ pub enum InstallError {
          {path}` shows its owner, mode and any access control entries), then try again"
     )]
     UnprotectedDirectory { path: PathBuf },
+    #[error(
+        "DNS could not be changed on every network service. Changed: {changed}. Not changed: \
+         {failed}. Run the same command again once that is fixed"
+    )]
+    SomeServices { changed: String, failed: String },
+    #[error(
+        "launchd still has {label} loaded, so it was left as it was; check it with `sudo launchctl \
+         print system/{label}` and run the same command again"
+    )]
+    StillLoaded { label: String },
 }
 
 /// The folders `install` writes into as root, whose contents the boot service or `sudo
 /// phylode` later run. Adding a path to the constants above means adding its folder here.
-const PROTECTED_DIRS: [&str; 5] = [
+const PROTECTED_DIRS: [&str; 6] = [
+    "/etc/newsyslog.d",
     "/usr/local/bin",
     "/usr/local/etc",
     "/usr/local/libexec",
@@ -134,9 +160,9 @@ pub fn install() -> Result<(), InstallError> {
     allow_through_firewall()?;
 
     step(&format!("Preparing the journal directory {LOG_DIR}"));
-    // Group admin, so `phylode report` needs no sudo; no one else can read it, because the
-    // journal is a complete browsing history.
-    make_dir(Path::new(LOG_DIR), 0o750, service_uid, admin_gid)?;
+    prepare_log_dir(service_uid, admin_gid)?;
+    // macOS newsyslog keeps the service logs from growing without end.
+    write_file(Path::new(NEWSYSLOG_PATH), NEWSYSLOG_CONFIG, 0o644, 0, 0)?;
 
     if Path::new(CONFIG_PATH).exists() {
         step(&format!("Keeping the existing configuration {CONFIG_PATH}"));
@@ -209,6 +235,9 @@ pub struct SwitchedOn {
 /// Points every network service on this Mac at the gatekeeper, after checking it answers —
 /// pointing DNS at a service that is not answering would leave the Mac unable to resolve
 /// anything.
+///
+/// Each service's DNS servers from before are saved, so `off` can put them back. A service
+/// that cannot be changed does not stop the others; the error afterwards names it.
 pub fn on() -> Result<SwitchedOn, InstallError> {
     require_root()?;
     let config = Config::load(Path::new(CONFIG_PATH)).map_err(|error| InstallError::Config {
@@ -217,10 +246,29 @@ pub fn on() -> Result<SwitchedOn, InstallError> {
     if !answers_within(&config, ANSWER_WAIT) {
         return Err(InstallError::NotAnswering);
     }
+    let saved_path = Path::new(DNS_BEFORE_ON_PATH);
+    let mut saved = read_saved_dns(saved_path);
     let mut services = Vec::new();
+    let mut failed = Vec::new();
     for service in network_services()? {
-        run(NETWORKSETUP, &["-setdnsservers", &service, "127.0.0.1"])?;
-        services.push(service);
+        let switched = run(NETWORKSETUP, &["-getdnsservers", &service]).and_then(|servers| {
+            // Switched on twice, the first `on` already saved what was there before.
+            if !points_at_gatekeeper(&servers) {
+                saved.insert(service.clone(), dns_servers(&servers));
+            }
+            run(NETWORKSETUP, &["-setdnsservers", &service, "127.0.0.1"])
+        });
+        match switched {
+            Ok(_) => services.push(service),
+            Err(error) => failed.push(format!("{service} ({error})")),
+        }
+    }
+    write_saved_dns(saved_path, &saved)?;
+    if !failed.is_empty() {
+        return Err(InstallError::SomeServices {
+            changed: services.join(", "),
+            failed: failed.join("; "),
+        });
     }
     Ok(SwitchedOn {
         services,
@@ -243,19 +291,101 @@ pub fn network_address(config: &Config) -> Option<IpAddr> {
     Some(socket.local_addr().ok()?.ip()).filter(|ip| !ip.is_unspecified())
 }
 
-/// Returns every network service that points at the gatekeeper to automatic DNS. Returns the
-/// services changed; services configured with other resolvers are left alone.
+/// Returns every network service that points at the gatekeeper to the DNS servers it had
+/// before `on` (automatic when none were saved). Returns the services changed; services
+/// configured with other resolvers are left alone.
+///
+/// What breaks if you change it: stop at the first service that fails and the ones after it
+/// keep pointing at a service that `uninstall` is about to remove — those resolve nothing.
 pub fn off() -> Result<Vec<String>, InstallError> {
     require_root()?;
+    let saved_path = Path::new(DNS_BEFORE_ON_PATH);
+    let saved = read_saved_dns(saved_path);
     let mut restored = Vec::new();
+    let mut failed = Vec::new();
     for service in network_services()? {
-        let servers = run(NETWORKSETUP, &["-getdnsservers", &service])?;
-        if points_at_gatekeeper(&servers) {
-            run(NETWORKSETUP, &["-setdnsservers", &service, "empty"])?;
-            restored.push(service);
+        let result = run(NETWORKSETUP, &["-getdnsservers", &service]).and_then(|servers| {
+            if !points_at_gatekeeper(&servers) {
+                return Ok(false);
+            }
+            let before = saved.get(&service).map_or("empty", String::as_str);
+            let mut args = vec!["-setdnsservers", service.as_str()];
+            args.extend(before.split(' '));
+            run(NETWORKSETUP, &args).map(|_| true)
+        });
+        match result {
+            Ok(true) => restored.push(service),
+            Ok(false) => {}
+            Err(error) => failed.push(format!("{service} ({error})")),
         }
     }
+    if !failed.is_empty() {
+        return Err(InstallError::SomeServices {
+            changed: restored.join(", "),
+            failed: failed.join("; "),
+        });
+    }
+    remove_if_present(saved_path)?;
     Ok(restored)
+}
+
+/// Whether any of this Mac's network services points at the gatekeeper. `false` when that
+/// cannot be read.
+///
+/// Used after a failed install: an update that stopped the old service but could not start
+/// the new one leaves such a Mac resolving nothing, and `phylode off` is the way back.
+pub fn this_mac_uses_it() -> bool {
+    network_services().is_ok_and(|services| {
+        services.iter().any(|service| {
+            run(NETWORKSETUP, &["-getdnsservers", service])
+                .is_ok_and(|servers| points_at_gatekeeper(&servers))
+        })
+    })
+}
+
+/// Where `on` keeps each network service's DNS servers from before, one `service<TAB>servers`
+/// line each, `empty` meaning automatic.
+const DNS_BEFORE_ON_PATH: &str = "/usr/local/etc/phylode/dns-before-on.tsv";
+
+/// The servers `networksetup -getdnsservers` listed, space-separated, or `empty` for none
+/// (it prints a sentence rather than an empty list).
+///
+/// What breaks if you change it: only addresses may come out of here, since they go back to
+/// `networksetup` as arguments.
+fn dns_servers(output: &str) -> String {
+    let servers: Vec<&str> = output
+        .split_whitespace()
+        .filter(|word| word.parse::<IpAddr>().is_ok())
+        .collect();
+    if servers.is_empty() {
+        "empty".to_string()
+    } else {
+        servers.join(" ")
+    }
+}
+
+/// The saved servers by service. A missing or unreadable file, or a line that is not a
+/// service and addresses, counts as nothing saved: that service goes back to automatic.
+fn read_saved_dns(path: &Path) -> std::collections::BTreeMap<String, String> {
+    fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| {
+            let (service, servers) = line.split_once('\t')?;
+            (dns_servers(servers) == servers).then(|| (service.to_string(), servers.to_string()))
+        })
+        .collect()
+}
+
+fn write_saved_dns(
+    path: &Path,
+    saved: &std::collections::BTreeMap<String, String>,
+) -> Result<(), InstallError> {
+    let text: String = saved
+        .iter()
+        .map(|(service, servers)| format!("{service}\t{servers}\n"))
+        .collect();
+    write_file(path, &text, 0o644, 0, 0)
 }
 
 /// Switches DNS back to automatic, stops and removes both launchd jobs, the updater and the
@@ -264,17 +394,22 @@ pub fn off() -> Result<Vec<String>, InstallError> {
 pub fn uninstall() -> Result<Vec<String>, InstallError> {
     // DNS goes first: once the service stops, a Mac still pointing at it resolves nothing.
     let restored = off()?;
-    bootout(GATEKEEPER_LABEL);
-    bootout(UPDATE_LABEL);
+    // Files go only once both jobs are gone. What breaks if you change it: deleting the plists
+    // of a job launchd still has loaded leaves a running service nothing can manage any more.
+    for label in [GATEKEEPER_LABEL, UPDATE_LABEL] {
+        unload(label)?;
+    }
     // Not an error when it was never added (the firewall was set up by hand, say).
     let _ = run(SOCKETFILTERFW, &["--remove", BINARY_PATH]);
     for path in [
         GATEKEEPER_PLIST_PATH,
         UPDATE_PLIST_PATH,
         UPDATE_SCRIPT_PATH,
+        NEWSYSLOG_PATH,
         BINARY_PATH,
     ] {
         remove_if_present(Path::new(path))?;
+        remove_if_present(&staged_path(Path::new(path)))?;
     }
     // Left behind only by an install that stopped between copying and renaming.
     remove_if_present(&Path::new(BINARY_PATH).with_extension("new"))?;
@@ -304,6 +439,11 @@ fn require_root() -> Result<(), InstallError> {
     } else {
         Err(InstallError::NotRoot)
     }
+}
+
+/// Whether this process runs with root's effective user ID. False when that cannot be told.
+pub fn running_as_root() -> bool {
+    run("/usr/bin/id", &["-u"]).is_ok_and(|uid| uid.trim() == "0")
 }
 
 /// Fails unless `dir` (or, if it does not exist yet, the nearest folder above it) and every
@@ -448,44 +588,71 @@ fn run(program: &str, args: &[&str]) -> Result<String, InstallError> {
     }
 }
 
+///
+/// Creating takes seven `dscl` steps, so it is all or nothing: a step that fails removes what
+/// the earlier ones made, and a half-made account left by an older version is removed and made
+/// again. What breaks if you change it: count a half-made account as existing and every later
+/// install stops at reading its ID, with no way forward but `dscl` by hand.
 fn ensure_service_user() -> Result<(), InstallError> {
     let record = format!("/Users/{SERVICE_USER}");
-    if run(DSCL, &[".", "-read", &record]).is_ok() {
+    let group = format!("/Groups/{SERVICE_USER}");
+    let complete = directory_id(&record, "UniqueID").is_ok()
+        && directory_id(&record, "PrimaryGroupID").is_ok()
+        && directory_id(&group, "PrimaryGroupID").is_ok();
+    if complete {
         println!("    already exists");
         return Ok(());
     }
+    remove_service_user(&record, &group);
     let users = run(DSCL, &[".", "-list", "/Users", "UniqueID"])?;
     let groups = run(DSCL, &[".", "-list", "/Groups", "PrimaryGroupID"])?;
     let id = next_system_id(&users, &groups)
         .ok_or(InstallError::NoFreeId)?
         .to_string();
-    let group = format!("/Groups/{SERVICE_USER}");
-    for args in [
-        vec![".", "-create", &record],
-        vec![".", "-create", &record, "UserShell", "/usr/bin/false"],
-        vec![".", "-create", &record, "RealName", "Phylode Gatekeeper"],
-        vec![".", "-create", &record, "UniqueID", &id],
-        vec![".", "-create", &record, "PrimaryGroupID", &id],
-        vec![".", "-create", &record, "NFSHomeDirectory", "/var/empty"],
-        vec![".", "-create", &group, "PrimaryGroupID", &id],
-    ] {
-        run(DSCL, &args)?;
+    let created = create_service_user(&record, &group, &id);
+    if created.is_err() {
+        remove_service_user(&record, &group);
     }
+    created?;
     println!("    created with ID {id}");
     Ok(())
 }
 
-/// One past the highest ID below 500 used by any account or group, so the same number is free
-/// for both. `None` when that would reach 500, where ordinary user accounts start.
+/// Deletes whatever exists of the service account and its group; either may be missing.
+fn remove_service_user(record: &str, group: &str) {
+    for path in [record, group] {
+        let _ = run(DSCL, &[".", "-delete", path]);
+    }
+}
+
+fn create_service_user(record: &str, group: &str, id: &str) -> Result<(), InstallError> {
+    for args in [
+        vec![".", "-create", record],
+        vec![".", "-create", record, "UserShell", "/usr/bin/false"],
+        vec![".", "-create", record, "RealName", "Phylode Gatekeeper"],
+        vec![".", "-create", record, "UniqueID", id],
+        vec![".", "-create", record, "PrimaryGroupID", id],
+        vec![".", "-create", record, "NFSHomeDirectory", "/var/empty"],
+        vec![".", "-create", group, "PrimaryGroupID", id],
+    ] {
+        run(DSCL, &args)?;
+    }
+    Ok(())
+}
+
+/// The highest ID below 500 that no account or group uses, so the same number is free for
+/// both. `None` when every one from 499 down to 400 is taken.
+///
+/// What breaks if you change it: Apple adds system accounts upward from the low hundreds, and
+/// a macOS update deletes any account holding an ID it wants (macOS 15 took 301–304 from Nix's
+/// build accounts). Counting down from 499 keeps as far from that as the system range allows.
 fn next_system_id(users: &str, groups: &str) -> Option<u32> {
-    users
+    let taken: std::collections::HashSet<u32> = users
         .lines()
         .chain(groups.lines())
         .filter_map(|line| line.split_whitespace().nth(1)?.parse::<u32>().ok())
-        .filter(|&id| id < 500)
-        .max()
-        .map(|highest| highest + 1)
-        .filter(|&id| id < 500)
+        .collect();
+    (400..500).rev().find(|id| !taken.contains(id))
 }
 
 /// Reads a numeric attribute such as `UniqueID` from a directory service record.
@@ -545,8 +712,77 @@ fn write_file(
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|source| io_error(parent, source))?;
     }
-    fs::write(path, contents).map_err(|source| io_error(path, source))?;
-    set_owner_and_mode(path, mode, uid, gid)
+    // Written beside the target and renamed over it, owner and mode already set. What breaks
+    // if you change it: rewritten in place, a list update already running reads the new
+    // script from where it had got to in the old one (bash reads as it goes), and launchd or
+    // a reader can see a half-written file.
+    let staged = staged_path(path);
+    remove_if_present(&staged)?;
+    fs::write(&staged, contents).map_err(|source| io_error(&staged, source))?;
+    set_owner_and_mode(&staged, mode, uid, gid)?;
+    fs::rename(&staged, path).map_err(|source| io_error(path, source))
+}
+
+/// Where a file is written before it replaces `path`: the same folder, so the rename is
+/// atomic.
+fn staged_path(path: &Path) -> PathBuf {
+    let name = path.file_name().map_or_else(
+        || "phylode".into(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    path.with_file_name(format!("{name}.phylode-new"))
+}
+
+/// Makes [`LOG_DIR`] root's, then gives the service account only its logs and the journal
+/// folder inside it. Group admin, so `phylode report` needs no sudo; no one else can read the
+/// contents, because the journal is a complete browsing history.
+///
+/// What breaks if you change it: newsyslog renames, compresses and chowns the logs as root,
+/// and launchd opens them as root. In a folder the service account can write, that account
+/// decides what those names point at — a link to a system file would hand it to the account,
+/// turning a compromised service into root (Apple's Secure Coding Guide, "Race Conditions and
+/// Secure File Operations": watch out for symbolic links in writable directories).
+fn prepare_log_dir(service_uid: u32, admin_gid: u32) -> Result<(), InstallError> {
+    // Executable for others so the service account can reach its own entries; it is not in
+    // the admin group. Nothing in here is readable to them.
+    make_dir(Path::new(LOG_DIR), 0o755, 0, admin_gid)?;
+    // From here on only root can add, rename or remove entries, so what is checked below is
+    // what gets chowned.
+    for log in SERVICE_LOGS {
+        let path = Path::new(log);
+        clear_unless(path, |meta| meta.is_file() && meta.nlink() == 1)?;
+        fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(path)
+            .map_err(|source| io_error(path, source))?;
+        lchown(path, Some(service_uid), Some(admin_gid))
+            .map_err(|source| io_error(path, source))?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o640))
+            .map_err(|source| io_error(path, source))?;
+    }
+    let journal = Path::new(JOURNAL_DIR);
+    clear_unless(journal, fs::Metadata::is_dir)?;
+    make_dir(journal, crate::journal::DIR_MODE, service_uid, admin_gid)
+}
+
+/// Removes whatever is at `path` unless it is missing or passes `keep`, which sees the entry
+/// itself rather than what a link points at. A link is removed, never followed.
+fn clear_unless(path: &Path, keep: impl Fn(&fs::Metadata) -> bool) -> Result<(), InstallError> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(io_error(path, error)),
+    };
+    if keep(&meta) {
+        return Ok(());
+    }
+    let removed = if meta.is_dir() {
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
+    };
+    removed.map_err(|source| io_error(path, source))
 }
 
 fn make_dir(path: &Path, mode: u32, uid: u32, gid: u32) -> Result<(), InstallError> {
@@ -576,8 +812,24 @@ fn io_error(path: &Path, source: std::io::Error) -> InstallError {
 
 /// Stops a launchd job and loads it again from its plist.
 fn reload(label: &str, plist: &str) -> Result<(), InstallError> {
-    bootout(label);
+    unload(label)?;
     run(LAUNCHCTL, &["bootstrap", "system", plist]).map(|_| ())
+}
+
+/// Stops a launchd job and waits until launchd has let go of it.
+///
+/// What breaks if you change it: `bootout` returns while launchd may still be tearing the job
+/// down (a list download finishing, say). Loading it again then fails with "Bootstrap failed:
+/// 5: Input/output error", and removing its files leaves a job nothing can manage.
+fn unload(label: &str) -> Result<(), InstallError> {
+    bootout(label);
+    if wait_for(BOOTOUT_WAIT, || !is_loaded(label)) {
+        Ok(())
+    } else {
+        Err(InstallError::StillLoaded {
+            label: label.to_string(),
+        })
+    }
 }
 
 /// Stops and unloads a launchd job. A job that is not loaded is already in the wanted state,
@@ -586,6 +838,11 @@ fn bootout(label: &str) {
     if run(LAUNCHCTL, &["bootout", &format!("system/{label}")]).is_err() {
         println!("    {label} was not running");
     }
+}
+
+/// Whether launchd still has this job loaded.
+fn is_loaded(label: &str) -> bool {
+    run(LAUNCHCTL, &["print", &format!("system/{label}")]).is_ok()
 }
 
 /// Polls `ready` once a second until it holds or `limit` passes.
@@ -655,13 +912,14 @@ fn network_services() -> Result<Vec<String>, InstallError> {
 }
 
 /// Parses `networksetup -listallnetworkservices`: the first line is a notice, a leading `*`
-/// marks a disabled service, and names may contain spaces.
+/// marks a disabled service, and names may contain spaces — even at either end, so they are
+/// kept exactly as listed or `networksetup` cannot find them again.
 fn parse_network_services(output: &str) -> Vec<String> {
     output
         .lines()
         .skip(1)
-        .map(|line| line.strip_prefix('*').unwrap_or(line).trim().to_string())
-        .filter(|name| !name.is_empty())
+        .map(|line| line.strip_prefix('*').unwrap_or(line).to_string())
+        .filter(|name| !name.trim().is_empty())
         .collect()
 }
 
@@ -674,11 +932,80 @@ fn points_at_gatekeeper(servers: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// Should change: what `networksetup -getdnsservers` printed becomes addresses, or
+    /// `empty` for its "none set" sentence; a saved file round-trips.
+    /// Should not change: anything that is not an address is never kept, so a tampered file
+    /// cannot slip other arguments to `networksetup`.
+    /// Should change: a file being replaced is swapped for a new one, so whoever already has
+    /// the old one open (bash running the updater) keeps reading the old contents whole.
+    /// Should not change: the path ends up with the new contents and the requested mode, and
+    /// nothing is left beside it.
+    #[test]
+    fn a_replaced_file_is_swapped_not_rewritten_in_place() {
+        use std::io::Read;
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = std::env::temp_dir().join(format!("phylode-swap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("phylode-update-lists");
+        std::fs::write(&path, "old script\n").unwrap();
+        let mut reader = std::fs::File::open(&path).unwrap();
+        let me = std::fs::metadata(&dir).unwrap();
+
+        write_file(&path, "new script\n", 0o755, me.uid(), me.gid()).unwrap();
+
+        let mut seen = String::new();
+        reader.read_to_string(&mut seen).unwrap();
+        assert_eq!(seen, "old script\n");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new script\n");
+        assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o777, 0o755);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dns_servers_from_before_are_saved_and_read_back() {
+        assert_eq!(
+            dns_servers("192.0.2.53\n2001:db8::53\n"),
+            "192.0.2.53 2001:db8::53"
+        );
+        assert_eq!(
+            dns_servers("There aren't any DNS Servers set on Wi-Fi.\n"),
+            "empty"
+        );
+
+        let path = std::env::temp_dir().join(format!("phylode-dns-{}", std::process::id()));
+        let mut saved = std::collections::BTreeMap::new();
+        saved.insert("Wi-Fi".to_string(), "192.0.2.53 198.51.100.53".to_string());
+        saved.insert(" USB LAN ".to_string(), "empty".to_string());
+        let text: String = saved
+            .iter()
+            .map(|(service, servers)| format!("{service}\t{servers}\n"))
+            .collect();
+        std::fs::write(&path, format!("{text}Ethernet\t-setairportpower on\n")).unwrap();
+        assert_eq!(read_saved_dns(&path), saved);
+        let _ = std::fs::remove_file(&path);
+        assert!(read_saved_dns(&path).is_empty());
+    }
+
+    /// Should change: a service name keeps spaces at either end, or `networksetup` cannot find
+    /// it again.
+    /// Should not change: the notice line is skipped and a disabled service loses its `*`.
+    #[test]
+    fn network_service_names_are_kept_exactly() {
+        let output = "An asterisk (*) denotes that a network service is disabled.\nWi-Fi\n*Thunderbolt Bridge\n USB LAN \n\n";
+        assert_eq!(
+            parse_network_services(output),
+            ["Wi-Fi", "Thunderbolt Bridge", " USB LAN "]
+        );
+    }
+
     #[test]
     fn the_next_id_is_free_for_both_accounts_and_groups() {
-        let users = "_www 70\n_phylodeish 250\nroot 0\njohn 501\n";
-        let groups = "admin 80\n_something 260\nstaff 20\n";
-        assert_eq!(next_system_id(users, groups), Some(261));
+        let users = "_www 70\n_modelmanagerd 301\n_taken 499\nroot 0\njohn 501\n";
+        let groups = "admin 80\n_also 498\nstaff 20\n";
+        assert_eq!(next_system_id(users, groups), Some(497));
     }
 
     /// Should change: the folder holding a symbolic link on the written path is checked, not
@@ -758,7 +1085,9 @@ mod tests {
 
     #[test]
     fn no_id_is_offered_once_the_system_range_is_full() {
-        assert_eq!(next_system_id("_last 499\n", ""), None);
+        let full: String = (400..500).map(|id| format!("_a{id} {id}\n")).collect();
+        assert_eq!(next_system_id(&full, ""), None);
+        assert_eq!(next_system_id("", ""), Some(499));
     }
 
     #[test]
@@ -805,6 +1134,58 @@ mod tests {
             assert!(plist.contains(&format!("<string>{SERVICE_USER}</string>")));
             assert!(plist.contains(&format!("<string>{LOG_DIR}/")));
         }
+    }
+
+    /// Every log launchd opens or newsyslog rotates is one `install` hands to the service
+    /// account, and the journal is where the default configuration puts it. A log missing
+    /// from the list would be created by launchd in a folder the account cannot write.
+    #[test]
+    fn install_prepares_every_log_the_jobs_write() {
+        let mut named: Vec<&str> = [GATEKEEPER_PLIST, UPDATE_PLIST, NEWSYSLOG_CONFIG]
+            .iter()
+            .flat_map(|text| text.split(['<', '>', ' ', '\n']))
+            .filter(|word| word.starts_with(LOG_DIR) && word.ends_with(".log"))
+            .collect();
+        named.sort_unstable();
+        named.dedup();
+        let mut prepared = SERVICE_LOGS.to_vec();
+        prepared.sort_unstable();
+        assert_eq!(named, prepared);
+        assert!(DEFAULT_CONFIG.contains(&format!("journal_dir = {JOURNAL_DIR}\n")));
+    }
+
+    /// Should change: a link or a second hard link in a log's place is removed, and what it
+    /// pointed at is left alone. Should not change: a plain log and a real folder are kept.
+    #[test]
+    fn a_planted_entry_is_removed_rather_than_followed() {
+        let dir = std::env::temp_dir().join(format!("phylode-logs-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("system-file");
+        fs::write(&target, "keep").unwrap();
+        let regular = |meta: &fs::Metadata| meta.is_file() && meta.nlink() == 1;
+
+        let link = dir.join("stderr.log");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        clear_unless(&link, regular).unwrap();
+        assert!(fs::symlink_metadata(&link).is_err());
+
+        let hard = dir.join("stdout.log");
+        fs::hard_link(&target, &hard).unwrap();
+        clear_unless(&hard, regular).unwrap();
+        assert!(fs::symlink_metadata(&hard).is_err());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+
+        let log = dir.join("update.log");
+        fs::write(&log, "line\n").unwrap();
+        clear_unless(&log, regular).unwrap();
+        assert_eq!(fs::read_to_string(&log).unwrap(), "line\n");
+
+        let journal = dir.join("queries");
+        fs::create_dir(&journal).unwrap();
+        clear_unless(&journal, fs::Metadata::is_dir).unwrap();
+        assert!(journal.is_dir());
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
