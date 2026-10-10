@@ -23,8 +23,10 @@ the combination HaGeZi recommends:
 
 Together they cover about one million domains once duplicates are removed. Your Mac
 downloads both every day at 04:17 and switches to a new copy only after checking that it's
-complete, keeping the previous one. The lists aren't part of this repository; HaGeZi
-publishes them under GPL-3.0.
+complete, keeping the previous one. A new copy with under half the entries of the one in
+use is set aside instead, in case the source was emptied or tampered with; the weekly
+summary notes it and `phylode status` explains how to use it. The lists aren't part of
+this repository; HaGeZi publishes them under GPL-3.0.
 
 To block less or more, change `protection` in `/usr/local/etc/phylode.conf`, then run
 `sudo phylode install` again:
@@ -137,10 +139,15 @@ this page. Phylode never checks for updates itself, so nothing about your networ
 To update, in the folder you installed from:
 
 ```bash
+git switch main
 git pull
 cargo build --release
 sudo ./target/release/phylode install
 ```
+
+`git switch main` matters if you installed a release with `git checkout v…`: that leaves the
+folder on no branch, and `git pull` alone stops with "You are not currently on a branch". To
+stay on releases instead, run `git fetch --tags` and `git checkout` the new version's tag.
 
 `install` replaces the running copy without a gap: Phylode keeps answering throughout, and
 your settings, lists and query journal stay as they are. `phylode --version` shows which
@@ -188,7 +195,10 @@ browsing history of everyone on your network, and your settings.
   ranges, any `serve_network`, and every network your Mac is connected to, as Apple defines
   a local network. If a name of your own points at a device at home, such as a
   remote-access name for a NAS, the weekly summary lists it; add an `internal_domain`
-  line for it to `/usr/local/etc/phylode.conf`.
+  line for it to `/usr/local/etc/phylode.conf`. On an IPv6-only network that reaches IPv4
+  through NAT64, Phylode recognises the standard prefix `64:ff9b::/96` by itself; if your
+  network uses another, add it as a `nat64_prefix` line, such as
+  `nat64_prefix = 64:ff9b:1::/48`, and run `sudo phylode install` again.
 - **It looks after itself.** Every 10 seconds, Phylode checks that it's still answering
   and restarts if it isn't. An upstream server that stops responding is tried again and
   returns when it recovers.
@@ -197,14 +207,15 @@ browsing history of everyone on your network, and your settings.
 
 ## Project status
 
-Phylode works and runs every day. The current version is 1.0.0; `main` is tested on every
-change and may be ahead of it. It's about 12,000 lines of Rust with 11 direct dependencies
-(181 packages in `Cargo.lock`) and 284 tests. Four entry points — packets from devices, packets from
-upstream servers, the blocklist parser and the configuration parser — are fuzzed by a
-GitHub Actions workflow.
+The current version is 1.1.0; `main` is tested on every change and may be ahead of it.
+It's about 12,000 lines of Rust with 11 direct dependencies (181 packages in `Cargo.lock`)
+and 288 tests. Four entry points — packets from devices, packets from upstream servers,
+the blocklist parser and the configuration parser — are fuzzed by a GitHub Actions
+workflow. With the strictest lists loaded (about 760,000 domains), Phylode peaked at
+132 MB of memory while reloading them and answering 5003 devices at once; the answer
+cache, nearly empty in that run, can add up to 64 MB more.
 
-Coming next: Phylode's own validation of incoming packets (today the DNS library does
-it), a macOS sandbox profile, and a choice of how strict the lists are.
+Coming next: installing with Homebrew, without the Rust toolchain.
 
 Not planned for now: routing all traffic through the Mac, protection away from your
 network, a graphical interface, and telemetry of any kind.

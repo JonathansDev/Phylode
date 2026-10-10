@@ -20,7 +20,9 @@ Phylode 使用 [HaGeZi](https://github.com/hagezi/dns-blocklists) 維護的兩�
   網路釣魚、詐騙和挖礦程式的網域。
 
 兩份合併、去除重複後約涵蓋 100 萬個網域。你的 Mac 每天 04:17 會下載這兩份名單，確認新版完整之後
-才換上，並保留上一版。名單不在這個 repo 裡；HaGeZi 以 GPL-3.0 授權發布。
+才換上，並保留上一版。新版的網域數不到目前使用中那份的一半時，會先擱著不用，以防來源被清空或竄改；
+每週摘要會記下這件事，`phylode status` 會說明要怎麼改用它。名單不在這個 repo 裡；HaGeZi 以 GPL-3.0
+授權發布。
 
 想擋少一點或多一點，在 `/usr/local/etc/phylode.conf` 改 `protection`，再執行一次
 `sudo phylode install`：
@@ -120,10 +122,15 @@ phylode block example.com
 要更新時，在當初安裝的資料夾裡執行：
 
 ```bash
+git switch main
 git pull
 cargo build --release
 sudo ./target/release/phylode install
 ```
+
+如果你是用 `git checkout v…` 裝某個發布版本，資料夾會不在任何分支上，只打 `git pull` 會停在
+「You are not currently on a branch」，所以要先 `git switch main`。想一直停在發布版本，就改成
+`git fetch --tags`，再 `git checkout` 新版本的標籤。
 
 `install` 會直接換掉正在執行的版本，中間不會中斷：Phylode 全程照常回應，你的設定、名單和查詢記錄都不變。
 `phylode --version` 會顯示目前安裝的版本。
@@ -158,19 +165,22 @@ sudo ./target/release/phylode install
   名稱絕不會送出去，藏在無害別名後面的追蹤器（CNAME 偽裝，或指向別處的 HTTPS 記錄）也會被封鎖。
   「你的網路」指私人位址範圍、`serve_network` 寫的網段，以及你的 Mac 接著的每個網段，跟 Apple
   對區域網路的定義相同。如果你自己的網域名稱指向家裡的裝置（例如 NAS 的遠端連線名稱），每週摘要
-  會列出它；在 `/usr/local/etc/phylode.conf` 加一行 `internal_domain` 即可。
+  會列出它；在 `/usr/local/etc/phylode.conf` 加一行 `internal_domain` 即可。只有 IPv6、透過 NAT64
+  連 IPv4 的網路，Phylode 會自己認得標準前綴 `64:ff9b::/96`；如果你的網路用的是別的前綴，加一行
+  `nat64_prefix`（例如 `nat64_prefix = 64:ff9b:1::/48`），再執行一次 `sudo phylode install`。
 - **自行維持運作。** Phylode 每 10 秒確認一次自己仍在回應，沒有回應就重新啟動。停止回應的上游
   伺服器會再次嘗試，恢復後自動重新使用。
 - **以最少的權限執行。** Phylode 以自己專屬的帳號執行，不是 root；53 埠由 macOS 開啟後再交給它。
 
 ## 開發狀態
 
-Phylode 已經能正常運作、每天都在使用。目前的版本是 1.0.0；`main` 每次改動都經過測試，可能比它新。程式約
-12,000 行 Rust，直接依賴 11 個套件（`Cargo.lock` 共 181 個），測試 284 則。四個入口——裝置送來的封包、上游
-回來的封包、封鎖名單的解析、設定檔的解析——由 GitHub Actions 工作流程進行模糊測試。
+目前的版本是 1.1.0；`main` 每次改動都經過測試，可能比它新。程式約
+12,000 行 Rust，直接依賴 11 個套件（`Cargo.lock` 共 181 個），測試 288 則。四個入口——裝置送來的封包、上游
+回來的封包、封鎖名單的解析、設定檔的解析——由 GitHub Actions 工作流程進行模糊測試。載入最嚴格的名單
+（約 76 萬個網域）、一邊重新載入名單一邊同時回應 5003 台裝置時，Phylode 最多用了 132 MB 記憶體；
+答案快取在那次實測裡幾乎是空的，最多還會再多 64 MB。
 
-接下來：由 Phylode 自己驗證收到的封包（目前由 DNS 函式庫負責）、macOS 沙箱設定，以及可選擇
-名單的嚴格程度。
+接下來：用 Homebrew 安裝，不必先裝 Rust 工具鏈。
 
 目前沒有計畫：讓所有流量都經過這台 Mac、離開這個網路時的保護、圖形介面，以及任何形式的遙測。
 

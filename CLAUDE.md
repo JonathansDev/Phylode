@@ -82,10 +82,18 @@ Run this once before starting work and put the result in the first paragraph of 
   plain language.
 - CI (`.github/workflows/ci.yml`) runs `cargo fmt --check`, clippy, the tests and
   `cargo deny` on every push and pull request; run the same locally before pushing.
-  `install.yml` runs `phylode install`, `on`, `off` and `uninstall` for real on a throwaway
-  macOS runner whenever `src/` or `deploy/` changes — that is where installation gets verified, not
-  on a contributor's own machine. `live.yml` drives a release build from 5003 source addresses on
-  a throwaway runner whenever the rate limit changes, for behaviour one Mac cannot produce.
+  Three more run on throwaway macOS runners for every pull request, and on pushes to `main`
+  that touch what they test. `install.yml` runs `phylode install`, `on`, `off` and
+  `uninstall` for real — that is where installation gets verified, not on a contributor's own
+  machine. `live.yml` drives a release build from 5003 source addresses, for behaviour one
+  Mac cannot produce, and measures peak memory with the strictest lists. `upgrade.yml`
+  installs the previous release and runs the README's update steps exactly as written.
+  `commits.yml` checks every new commit's
+  message against "Commits and pushes" below (`.github/scripts/check-commit-messages.sh`).
+- `.claude/settings.json` applies to every Claude Code session in this repository, cloud ones
+  included: it keeps session links out of commits and pull requests and refuses force pushes,
+  branch deletion and `gh repo delete`. Keep anything a cloud session must obey there or in
+  CI, not in personal settings that never reach it.
 
 ## Commits and pushes
 
@@ -100,15 +108,17 @@ like a product's release history, not a work log.
   change moved (test count, dependency count) goes in that change's commit, not a separate
   one. A breakage found before pushing is fixed inside the commit that introduced it; only
   a breakage found after it reached `main` gets its own `Fix:` commit.
-- **What reaches `main` is finished.** Every commit pushed to `main` builds and passes the
-  checks relevant to it: code or dependency changes need fmt, clippy, the tests and, when
-  `Cargo.toml` or `Cargo.lock` changed, `cargo deny`; documentation-only changes need none of
-  those (CI skips them too). Local checkpoints during long work are fine — tidy them into
+- **Everything reaches `main` through a pull request.** `main` accepts no direct pushes;
+  a pull request merges once every check passes — CI, the commit message check and the
+  install, live and upgrade tests — as a rebase, so each
+  commit lands as written. Before pushing a branch, run what the change touches locally: code
+  or dependency changes need fmt, clippy, the tests and, when `Cargo.toml` or `Cargo.lock`
+  changed, `cargo deny`. Local checkpoints during long work are fine — tidy them into
   coherent commits before pushing.
-- **What only CI can check goes through a branch first.** A change to `.github/workflows/`,
+- **What only CI can check passes on the branch first.** A change to `.github/workflows/`,
   or to anything `install.yml` exercises (`src/install/`, `deploy/`), cannot be verified
-  locally: push it to a branch, run the workflow there (`install.yml` has a manual trigger),
-  and bring it to `main` only once it passes. A step that has never run is not finished.
+  locally: let the pull request run it (`install.yml` also has a manual trigger) and merge
+  only once it passes. A step that has never run is not finished.
 - **Summary line:** one of five type prefixes, then an imperative sentence; at most 72
   characters in total, no trailing full stop. The sentence says what changes for the person
   using it rather than which files moved: `Fix: Keep the journal within its retention on a
@@ -125,11 +135,27 @@ like a product's release history, not a work log.
   `Claude Opus 5.5`). Never add session links (`Claude-Session:`, `claude.ai/code/…`),
   "Generated with" lines or any other trailer a tool offers — the history is public and
   cannot be cleaned without recreating the repository.
-- **Body** (wrapped at 72): why the change was needed, what changed, and what is now true —
-  motivation, modifications, result. For a batch, one short paragraph or bullet per fix.
-- **Security fixes** state the impact in one line ("A standard account could replace the
-  installed binary"), then how it was addressed ("Install now refuses folders that account
-  can write"). No exploit detail.
+- **Body** (wrapped at 72) reads like release notes, in two parts:
+  1. One sentence on what changes for the person using Phylode. A fix that closes a security
+     or safety gap starts it with `Impact:` and says what could happen before ("Impact: A
+     standard account could replace the installed binary"), with no exploit detail.
+  2. A blank line, then one line per change, each starting with `Added`, `Fixed`,
+     `Changed`, `Corrected` or `Removed`.
+
+  A correction states what is true, not a reply to an earlier commit: "Corrected the
+  README: hickory-dns reads incoming packets, not Phylode's own code", not "The previous
+  commit was wrong".
+
+  ```
+  Fix: Guard against rebinding through a network's own NAT64 prefix
+
+  Impact: On an IPv6-only network with its own NAT64 prefix, a domain
+  could point devices at addresses inside the network.
+
+  - Added nat64_prefix for networks that use their own NAT64 prefix
+  - Fixed rebinding protection missing addresses inside that prefix
+  - Changed phylode status to list the prefixes in use
+  ```
 - In English, like the rest of the repository: the people reading `git log` are
   contributors.
 
