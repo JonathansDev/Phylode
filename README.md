@@ -128,6 +128,24 @@ You need an administrator account to change the lists.
 - `sudo phylode forget` deletes the query journal and the saved weekly summaries now,
   while Phylode keeps running.
 
+## Update Phylode
+
+Each version is listed on the [Releases](https://github.com/Strofai/Phylode/releases) page
+with what changed. To hear about new ones, choose Watch > Custom > Releases at the top of
+this page. Phylode never checks for updates itself, so nothing about your network leaves it.
+
+To update, in the folder you installed from:
+
+```bash
+git pull
+cargo build --release
+sudo ./target/release/phylode install
+```
+
+`install` replaces the running copy without a gap: Phylode keeps answering throughout, and
+your settings, lists and query journal stay as they are. `phylode --version` shows which
+version is installed.
+
 ## If something goes wrong
 
 Run `phylode diagnostics`. It shows versions, states, counts and recent events, with
@@ -154,6 +172,11 @@ browsing history of everyone on your network, and your settings.
   blocked each day) in `/usr/local/etc/phylode.conf` and run `sudo phylode install`. The
   weekly summary says "cannot tell" for whatever it can no longer see. A change applies from
   then on; what is already kept stays until it expires, and `phylode status` says until when.
+- **Apps that check signatures keep working.** Some apps ask the device to verify each
+  answer's DNSSEC signature (Apple's `requiresDNSSECValidation`). Phylode passes the
+  signatures, and the proof that a name doesn't exist, on unchanged to any device that asks
+  for them, so these apps connect as they would on any other network. Blocked domains get
+  an unsigned answer, so such an app can't reach them either.
 - **Allowing works right away.** Devices remember a blocked answer for only 2 seconds.
 - **Devices aren't pushed to another DNS server.** Phylode never answers REFUSED, which
   would make devices switch servers and stop being filtered. A device sending too many
@@ -174,9 +197,9 @@ browsing history of everyone on your network, and your settings.
 
 ## Project status
 
-Phylode works and runs every day, but there's no release yet: `main` is the current
-version. It's about 12,000 lines of Rust with 11 direct dependencies (181 packages in
-`Cargo.lock`) and 277 tests. Four entry points — packets from devices, packets from
+Phylode works and runs every day. The current version is 1.0.0; `main` is tested on every
+change and may be ahead of it. It's about 12,000 lines of Rust with 11 direct dependencies
+(181 packages in `Cargo.lock`) and 284 tests. Four entry points — packets from devices, packets from
 upstream servers, the blocklist parser and the configuration parser — are fuzzed by a
 GitHub Actions workflow.
 
