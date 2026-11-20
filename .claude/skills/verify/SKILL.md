@@ -8,15 +8,33 @@ description: How to run Phylode and watch a change at its real surfaces — the 
 Phylode is a DNS service, so a change is verified by running it and sending it queries,
 not by reading the code or running the test suite.
 
+What to verify is listed in the feature map, [Features.md](Features.md): one file per surface
+under `Features/`. A change to what a user sees updates its feature file in the same commit.
+
 ## Start a scratch instance
 
 ```bash
 cargo build --release
 W=$(mktemp -d)
 printf '# Number of entries: 1\nads.example.com\n' > "$W/list.txt"
-printf 'listen = [::]:15353\nupstream = "tls 1.1.1.1 cloudflare-dns.com"\nblock_ttl_secs = 2\nblocklist = %s/list.txt\njournal_dir = %s/journal\n' "$W" "$W" > "$W/c.conf"
+printf 'listen = [::]:15353\nupstream = "tls 1.1.1.1 cloudflare-dns.com"\nblock_ttl_secs = 2\nblocklist = %s/list.txt\nallowlist = %s/allow.txt\nuser_blocklist = %s/block.txt\njournal_dir = %s/journal\n' "$W" "$W" "$W" "$W" > "$W/c.conf"
 ./target/release/phylode --config "$W/c.conf" > "$W/serve.log" 2>&1 &
+echo $! > "$W/pid"
 ```
+
+Ready means answering, not merely started: `dig @::1 -p 15353 example.com +short` returns
+an address. Without `allowlist` and `user_blocklist` in the configuration, `allow` and
+`block` stop with an error naming the missing key.
+
+## Doctor
+
+Run before driving, and again after anything surprising. All read-only:
+
+- `kill -0 "$(cat "$W/pid")"`: the instance this run started is alive (never find it by name).
+- `./target/release/phylode --version` matches `version` in `Cargo.toml`: the build is current.
+- `lsof -nP -a -p "$(cat "$W/pid")" -i :15353`: our process holds the port.
+- `./target/release/phylode --config "$W/c.conf" status`: reads this run's files, not
+  `/usr/local/etc/phylode.conf`.
 
 - Port 53 is bound by launchd in a real install; use a high port. 5353 belongs to mDNSResponder.
 - Use the release binary. With the macOS application firewall on, a binary the firewall
@@ -56,7 +74,24 @@ packets, send a well-formed query first.
 ## Clean up before reporting
 
 The Mac running these checks is the owner's own machine, so a verification leaves nothing
-behind. Before writing the report, stop every instance you started, remove every worktree
+behind. Copy the evidence you will quote (`serve.log`, the journal files, command output) out
+of the scratch directory first. Then stop the instance by its pid (`kill "$(cat "$W/pid")"`),
+never by name, and every other instance you started, remove every worktree
 and scratch directory you created, and show that they are gone: `pgrep -fl phylode` finds
 no instance, `git worktree list` shows only the main checkout, and the scratch paths no
 longer exist. Put that output in the report.
+
+## Model checks
+
+A model checker (TLC) tries every order of steps in a small TLA+ model, which tests cannot.
+The `Model check` workflow (`.github/workflows/model.yml`) runs each model, and also runs it
+against the broken order it guards, which must fail; never run TLC on the owner's Mac.
+
+| Model | Promise | Covers | Matches the code of |
+|---|---|---|---|
+| `verification/DnsSwitch.tla` | once `off` finishes, every network service has the DNS it had before `on`, whatever is interrupted | `on`, `switch_service`, `off`, `read_saved_dns`, `write_saved_dns` in `src/install/switch.rs` | `Fix: Keep hand-set DNS servers when phylode on is interrupted` |
+
+When a change touches a covered function, read it against the model: each action names the
+call it stands for. Update the model from the code, never to make it pass, and move the last
+column to the commit that confirmed it. A counterexample is replayed against the code step
+by step; if every step can happen, it is a bug: write the failing test, then fix the code.

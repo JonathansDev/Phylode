@@ -52,7 +52,7 @@ Before you begin, you need:
 Then, in Terminal:
 
 ```bash
-git clone https://github.com/Strofai/Phylode.git
+git clone https://github.com/JonathansDev/Phylode.git
 cd Phylode
 cargo build --release
 sudo ./target/release/phylode install
@@ -130,7 +130,7 @@ You need an administrator account to change the lists.
 
 ## Update Phylode
 
-Each version is listed on the [Releases](https://github.com/Strofai/Phylode/releases) page
+Each version is listed on the [Releases](https://github.com/JonathansDev/Phylode/releases) page
 with what changed. To hear about new ones, choose Watch > Custom > Releases at the top of
 this page. Phylode never checks for updates itself, so nothing about your network leaves it.
 
@@ -155,7 +155,7 @@ version is installed.
 
 Run `phylode diagnostics`. It shows versions, states, counts and recent events, with
 network addresses and home folder names removed, so you can paste it into a public
-[bug report](https://github.com/Strofai/Phylode/issues/new/choose).
+[bug report](https://github.com/JonathansDev/Phylode/issues/new/choose).
 
 Don't post your query journal or the output of `phylode status`. They contain the
 browsing history of everyone on your network, and your settings.
@@ -205,9 +205,9 @@ browsing history of everyone on your network, and your settings.
 
 ## Project status
 
-The current version is 1.1.2; `main` is tested on every change and may be ahead of it.
+The current version is 1.1.3; `main` is tested on every change and may be ahead of it.
 It's about 12,000 lines of Rust with 11 direct dependencies (181 packages in `Cargo.lock`)
-and 289 tests. Four entry points — packets from devices, packets from upstream servers,
+and 291 tests. Four entry points — packets from devices, packets from upstream servers,
 the blocklist parser and the configuration parser — are fuzzed by a GitHub Actions
 workflow. With the strictest lists loaded (about 760,000 domains), Phylode peaked at
 132 MB of memory while reloading them and answering 5003 devices at once; the answer
