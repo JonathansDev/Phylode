@@ -6,14 +6,15 @@ meets; proof through one entry point does not cover another the file lists.
 | Feature | What the person sees |
 |---|---|
 | [DNS answers](Features/Dns-Answers.md) | Devices get answers, blocked names get `0.0.0.0`, outsiders get nothing |
-| [Command line](Features/Command-Line.md) | `allow`, `block`, `status`, `diagnostics`, `--version` and their messages |
+| [Command line](Features/Command-Line.md) | `allow`, `block`, `status`, `feedback`, `--version`, the help and their messages |
 | [Weekly summary](Features/Weekly-Summary.md) | `phylode report`: seven numbered sections about the week |
 | [Installation](Features/Installation.md) | `install`, `on`, `off`, `uninstall`, `forget`; only ever run in CI |
 
 ## Baseline every recipe starts from
 
-- **Build**: `cargo build --release`, once per change. Use the release binary; see the
-  firewall note in [SKILL.md](SKILL.md).
+- **Build**: the release binary of the commit under test, once per change: the Install test's
+  `phylode-release` artifact, or `cargo build --release` when no run fits (SKILL.md 〈Start a
+  scratch instance〉). Use the release binary; see the firewall note in [SKILL.md](SKILL.md).
 - **Data**: an empty scratch directory `$W` with the configuration from SKILL.md 〈Start a
   scratch instance〉: one list entry (`ads.example.com`), empty allow and block files, and
   the journal in `$W/journal`.
