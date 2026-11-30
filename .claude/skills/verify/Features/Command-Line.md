@@ -10,9 +10,8 @@ Installation commands are in [Installation](Installation.md); `report` is in
 - `C1` `phylode allow <domain>` allows a name within seconds and takes it off the user's
   block list; `phylode block <domain>` does the reverse. Each undoes the other.
 - `C2` `phylode status` shows the configuration, the served networks, the lists and the
-  journal level.
-- `C2` also shows the version and, on a real install, where it came from (Homebrew or
-  source) and how the last upgrade went.
+  journal level, the version and, on a real install, where it came from (Homebrew or source)
+  and how the last upgrade went.
 - `C3` `phylode feedback` prints versions, states, counts and recent events with no
   domains, addresses or home folder names.
 - `C4` `phylode --version` (`-V`, `version`) prints the version in `Cargo.toml`; a test build
