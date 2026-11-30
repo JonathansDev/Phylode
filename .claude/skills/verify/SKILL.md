@@ -16,11 +16,10 @@ under `Features/`. A change to what a user sees updates its feature file in the 
 The release binary is built in CI: every Install test run keeps it for three days as the
 artifact `phylode-release` (`.github/workflows/install.yml`, which also has a manual trigger).
 Download the artifact of the run for the commit under test and unpack it to
-`target/release/phylode` rather than compiling on a laptop. Build it yourself only when no run
-fits:
+`target/release/phylode` rather than compiling on a laptop. Only when no run fits, and on the
+owner's Mac only after asking, build it yourself with `cargo build --release`. Then:
 
 ```bash
-cargo build --release
 W=$(mktemp -d)
 printf '# Number of entries: 1\nads.example.com\n' > "$W/list.txt"
 printf 'listen = [::]:15353\nupstream = "tls 1.1.1.1 cloudflare-dns.com"\nblock_ttl_secs = 2\nblocklist = %s/list.txt\nallowlist = %s/allow.txt\nuser_blocklist = %s/block.txt\njournal_dir = %s/journal\n' "$W" "$W" "$W" "$W" > "$W/c.conf"
