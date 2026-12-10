@@ -207,8 +207,9 @@ browsing history of everyone on your network, and your settings.
 ## How Phylode protects your network
 
 - **Your network stays online.** If a list update can't be used, Phylode keeps blocking
-  with the previous list. If no list can be loaded at all, it allows everything and notes it
-  in the weekly summary, rather than cutting off the internet.
+  with the previous list. If a list is damaged when Phylode starts, it uses the previous
+  version the daily update kept. If no list can be loaded at all, it allows everything and
+  notes it in the weekly summary, rather than cutting off the internet.
 - **Lookups leave your network encrypted.** Phylode uses DNS-over-TLS or DNS-over-HTTPS
   and never falls back to unencrypted DNS (RFC 8310 Strict Privacy, the same default Apple
   uses). If every upstream server is unreachable, it answers from recent results.
@@ -252,7 +253,7 @@ browsing history of everyone on your network, and your settings.
 
 The current version is 1.2.0; `main` is tested on every change and may be ahead of it.
 It's about 13,000 lines of Rust with 12 direct dependencies (181 packages in `Cargo.lock`)
-and 320 tests. Four entry points — packets from devices, packets from upstream servers,
+and 321 tests. Four entry points — packets from devices, packets from upstream servers,
 the blocklist parser and the configuration parser — are fuzzed by a GitHub Actions
 workflow. With the strictest lists loaded (about 760,000 domains), Phylode peaked at
 132 MB of memory while reloading them and answering 5003 devices at once; the answer
