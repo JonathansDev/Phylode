@@ -19,7 +19,8 @@ use phylode::install;
 use phylode::journal::{self, EventKind, Journal, LocalZone};
 use phylode::log_line;
 use phylode::policy::{
-    Allowlist, AttachedNetworks, Blocklist, RebindGuard, ServedNetworks, held_entries, held_path,
+    Allowlist, AttachedNetworks, Blocklist, BlocklistError, RebindGuard, ServedNetworks,
+    held_entries, held_path,
 };
 use phylode::report;
 use phylode::upstream::{self, Conductor};
@@ -397,14 +398,33 @@ async fn reload_blocklist(blocklist: &Blocklist, config: &Config, journal: Optio
         .collect();
     let journal = journal.cloned();
 
-    let _ = tokio::task::spawn_blocking(move || match blocklist.load_all(&required, &optional) {
+    let _ = tokio::task::spawn_blocking(move || {
+        let load = blocklist.load_all(&required, &optional);
+        for restored in &load.restored {
+            log_line!("Blocklist could not be used at startup: {restored}");
+            if let Some(journal) = journal.as_ref() {
+                journal.event(EventKind::BlocklistRestored, restored.to_string());
+            }
+        }
+        report_load(load.outcome, &blocklist, journal.as_ref());
+    })
+    .await;
+}
+
+/// Logs and journals how a blocklist load ended.
+fn report_load(
+    outcome: Result<usize, BlocklistError>,
+    blocklist: &Blocklist,
+    journal: Option<&Journal>,
+) {
+    match outcome {
         Ok(count) => {
             log_line!(
                 "{}: {}",
                 install::BLOCKLIST_LOADED,
                 plural(count, "domain", "domains")
             );
-            if let Some(journal) = journal.as_ref() {
+            if let Some(journal) = journal {
                 journal.event(
                     EventKind::BlocklistLoaded,
                     plural(count, "domain", "domains"),
@@ -422,19 +442,18 @@ async fn reload_blocklist(blocklist: &Blocklist, config: &Config, journal: Optio
                      already loaded ({}).",
                     plural(loaded, "domain", "domains")
                 );
-                if let Some(journal) = journal.as_ref() {
+                if let Some(journal) = journal {
                     journal.event(EventKind::BlocklistKept, error.to_string());
                 }
             }
             None => {
                 log_line!("Blocklist failed to load; allowing everything for now: {error}");
-                if let Some(journal) = journal.as_ref() {
+                if let Some(journal) = journal {
                     journal.event(EventKind::BlocklistFailed, error.to_string());
                 }
             }
         },
-    })
-    .await;
+    }
 }
 
 async fn reload_allowlist(allowlist: &Allowlist, path: &Path, journal: Option<&Journal>) {

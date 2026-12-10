@@ -30,7 +30,9 @@
   count validates and the previous one is kept. One with under half the entries of the list
   in use is set aside as `<name>.held.txt` (`held_path` in `src/policy/blocklist.rs`), which
   the service journals and `phylode status` explains; `tests/list_update.rs` runs the
-  script to check it. In the service, a list that cannot be used
-  leaves the previous one blocking; only having no list at all counts as no protection.
+  script to check it. Before swapping a new list in, the script copies the one in use to
+  `<name>.prev.txt` (`backup_path` in `src/policy/blocklist.rs`). In the service, a list
+  that cannot be used leaves the previous one blocking; at startup, with nothing loaded yet,
+  it is replaced by that backup. Only having no list at all counts as no protection.
 - The deployment files' contract is guarded by `tests/deploy_contract.rs`; changes to the
   plists or scripts must keep it passing.

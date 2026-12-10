@@ -393,7 +393,14 @@ fn status(config_path: &Path) -> ExitCode {
     // Load them the way the service does, so the number matches what the service sees.
     let blocklist = Blocklist::new();
     let optional: Vec<&Path> = config.user_blocklist().into_iter().collect();
-    match blocklist.load_all(config.blocklists(), &optional) {
+    let load = blocklist.load_all(config.blocklists(), &optional);
+    for restored in &load.restored {
+        out_line!(
+            "  Warning: {restored}. The service keeps any list it loaded before; if it \
+             restarted now it would use that backup"
+        );
+    }
+    match load.outcome {
         Ok(_) => out_line!(
             "  {} will be blocked in total",
             plural(blocklist.loaded_len().unwrap_or(0), "domain", "domains")
@@ -612,7 +619,10 @@ fn feedback(config_path: &Path) -> ExitCode {
         facts.answering = install::answers_within(config, Duration::ZERO);
         let blocklist = Blocklist::new();
         let optional: Vec<&Path> = config.user_blocklist().into_iter().collect();
-        facts.blocklist_domains = blocklist.load_all(config.blocklists(), &optional).ok();
+        facts.blocklist_domains = blocklist
+            .load_all(config.blocklists(), &optional)
+            .outcome
+            .ok();
         facts.blocklist_ages = config.blocklists().iter().map(|p| age_in_days(p)).collect();
         let count = |path: Option<&Path>| path.map_or(Some(0), |p| cli::entry_count(p).ok());
         facts.allowlist_entries = count(config.allowlist());

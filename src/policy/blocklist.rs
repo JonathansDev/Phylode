@@ -15,17 +15,56 @@ pub enum BlocklistError {
         #[source]
         source: std::io::Error,
     },
-    /// The required lists were readable but produced no domains at all (or the
-    /// configuration lists no files). Treated as a load failure: counting 0 entries as
-    /// success would make the weekly summary claim "protection was continuous" while
-    /// nothing was being blocked.
-    #[error("the blocklist files hold no domains ({0} files)")]
-    Empty(usize),
+    /// A required list read but held no domains. The daily update never installs such a
+    /// file, so it was damaged afterwards. Treated as a load failure: counting 0 entries as
+    /// success would shrink what is blocked, or make the weekly summary claim "protection was
+    /// continuous" while nothing was being blocked.
+    #[error("blocklist {path} holds no domains")]
+    Empty { path: std::path::PathBuf },
+    /// The configuration names no blocklist file.
+    #[error("the configuration names no blocklist files")]
+    NoLists,
     #[error(
         "blocklist {path} is larger than {} MB, which no real list comes close to",
         MAX_LIST_BYTES / (1024 * 1024)
     )]
     TooLarge { path: std::path::PathBuf },
+    /// At startup a required list could not be used, and neither could the backup the daily
+    /// update keeps beside it.
+    #[error("{list}, and its backup could not be used either: {backup}")]
+    NoBackup {
+        list: Box<BlocklistError>,
+        backup: Box<BlocklistError>,
+    },
+}
+
+/// A required list that could not be used when nothing was loaded yet, replaced by the
+/// backup the daily update keeps beside it.
+#[derive(Debug)]
+pub struct Restored {
+    list: PathBuf,
+    reason: BlocklistError,
+}
+
+impl std::fmt::Display for Restored {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}; blocking with its backup {} instead",
+            self.reason,
+            backup_path(&self.list).display()
+        )
+    }
+}
+
+/// What one [`Blocklist::load_all`] did.
+#[derive(Debug)]
+#[must_use]
+pub struct Load {
+    /// How many domains are loaded now, or why not every file could be used.
+    pub outcome: Result<usize, BlocklistError>,
+    /// The lists replaced by their backup. Only a load with nothing loaded before uses one.
+    pub restored: Vec<Restored>,
 }
 
 /// The most one list file may hold. The lists in use are under 20 MB each; this keeps
@@ -49,6 +88,29 @@ pub fn held_path(list: &Path) -> PathBuf {
 pub fn held_entries(list: &Path) -> Option<usize> {
     let text = read_list(&held_path(list)).ok()?;
     Some(text.lines().filter(|line| !line.starts_with('#')).count())
+}
+
+/// Where the daily update keeps the version of `list` it replaced last. Read only when the
+/// service starts and `list` cannot be used, so a list damaged across a restart does not
+/// leave the network unfiltered until the next update.
+///
+/// What breaks if you change it: `deploy/update-blocklists.sh` writes `$name.prev.txt`
+/// beside `$name.txt`; change one without the other and the backup is never found.
+fn backup_path(list: &Path) -> PathBuf {
+    list.with_extension("prev.txt")
+}
+
+/// Reads and parses a list the configuration requires. One holding no domains counts as
+/// damaged, because the daily update never installs one.
+fn read_required(path: &Path) -> Result<HashSet<String>, BlocklistError> {
+    let mut domains = HashSet::new();
+    parse_into(&read_list(path)?, &mut domains);
+    if domains.is_empty() {
+        return Err(BlocklistError::Empty {
+            path: path.to_path_buf(),
+        });
+    }
+    Ok(domains)
 }
 
 /// Reads one list file, refusing anything over [`MAX_LIST_BYTES`] without reading the rest.
@@ -145,34 +207,52 @@ impl Blocklist {
 
     /// Reads every source file and swaps the whole set in at once.
     ///
-    /// If any file in `required` cannot be read, if they yield 0 domains between them, or if
-    /// an `optional` file exists but cannot be read, the load fails: a list already loaded
-    /// stays in place whole, and with none loaded yet the files that did read are used.
-    /// `optional` holds files whose absence is normal — for instance the one that only
-    /// exists once `phylode block` has been used.
+    /// If any file in `required` cannot be read or holds no domains, or if an `optional` file
+    /// exists but cannot be read, the load fails: a list already loaded stays in place whole.
+    /// With none loaded yet, a required file that cannot be used is replaced by its backup
+    /// (`<name>.prev.txt`), and the files that did read are used even if one has no usable
+    /// backup. `optional` holds files whose absence is normal — for instance the one that
+    /// only exists once `phylode block` has been used.
     ///
     /// What breaks if you change it: a failure must never clear or shrink the existing list —
-    /// that would escalate "the update failed" into "less is blocked". And with nothing loaded
-    /// yet, discarding the files that read means one missing download leaves the whole network
-    /// unfiltered from startup.
-    pub fn load_all(
-        &self,
-        required: &[impl AsRef<Path>],
-        optional: &[impl AsRef<Path>],
-    ) -> Result<usize, BlocklistError> {
+    /// that would escalate "the update failed" into "less is blocked"; the backup is older
+    /// than a loaded list, so it is only for startup. And with nothing loaded yet, discarding
+    /// what did read means one damaged file leaves the whole network unfiltered from startup.
+    pub fn load_all(&self, required: &[impl AsRef<Path>], optional: &[impl AsRef<Path>]) -> Load {
+        let mut restored = Vec::new();
+        if required.is_empty() {
+            return Load {
+                outcome: Err(BlocklistError::NoLists),
+                restored,
+            };
+        }
+        let starting = self.snapshot().is_none();
         let mut domains = HashSet::new();
         let mut failure = None;
 
         for path in required {
-            match read_list(path.as_ref()) {
-                Ok(text) => parse_into(&text, &mut domains),
+            let path = path.as_ref();
+            match read_required(path) {
+                Ok(found) => domains.extend(found),
+                Err(reason) if starting => match read_required(&backup_path(path)) {
+                    Ok(found) => {
+                        domains.extend(found);
+                        restored.push(Restored {
+                            list: path.to_path_buf(),
+                            reason,
+                        });
+                    }
+                    Err(backup) => {
+                        failure.get_or_insert(BlocklistError::NoBackup {
+                            list: Box::new(reason),
+                            backup: Box::new(backup),
+                        });
+                    }
+                },
                 Err(error) => {
                     failure.get_or_insert(error);
                 }
             }
-        }
-        if domains.is_empty() && failure.is_none() {
-            return Err(BlocklistError::Empty(required.len()));
         }
 
         for path in optional {
@@ -187,15 +267,16 @@ impl Blocklist {
             }
         }
 
-        match failure {
+        let outcome = match failure {
             None => Ok(self.install(domains)),
             Some(error) => {
-                if self.snapshot().is_none() && !domains.is_empty() {
+                if starting && !domains.is_empty() {
                     self.install(domains);
                 }
                 Err(error)
             }
-        }
+        };
+        Load { outcome, restored }
     }
 
     /// Swaps in a list from contents already in hand. Used by the tests and the blocklist
@@ -311,14 +392,23 @@ mod tests {
         let none: &[&Path] = &[];
 
         let list = Blocklist::new();
-        assert!(matches!(
-            list.load_all(&[&empty], none),
-            Err(BlocklistError::Empty(1))
-        ));
+        match list.load_all(&[&empty], none).outcome {
+            Err(BlocklistError::NoBackup { list: damaged, .. }) => {
+                assert!(matches!(*damaged, BlocklistError::Empty { .. }))
+            }
+            other => panic!("expected an empty list with no backup, got {other:?}"),
+        }
         assert_eq!(list.lookup("ads.example.com"), Verdict::Unavailable);
+        assert!(matches!(
+            Blocklist::new().load_all(none, none).outcome,
+            Err(BlocklistError::NoLists)
+        ));
 
-        assert_eq!(list.load_all(&[&full], none).unwrap(), 1);
-        assert!(list.load_all(&[&empty], none).is_err());
+        assert_eq!(list.load_all(&[&full], none).outcome.unwrap(), 1);
+        assert!(matches!(
+            list.load_all(&[&empty], none).outcome,
+            Err(BlocklistError::Empty { .. })
+        ));
         assert_eq!(
             list.lookup("ads.example.com"),
             Verdict::Blocked,
@@ -345,20 +435,27 @@ mod tests {
         std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
 
         let fresh = Blocklist::new();
-        assert!(fresh.load_all(&[&tier, &missing], &[] as &[&Path]).is_err());
+        assert!(
+            fresh
+                .load_all(&[&tier, &missing], &[] as &[&Path])
+                .outcome
+                .is_err()
+        );
         assert_eq!(fresh.lookup("ads.example.com"), Verdict::Blocked);
 
         let fresh = Blocklist::new();
-        assert!(fresh.load_all(&[&tier], &[&unreadable]).is_err());
+        assert!(fresh.load_all(&[&tier], &[&unreadable]).outcome.is_err());
         assert_eq!(fresh.lookup("ads.example.com"), Verdict::Blocked);
 
         let running = Blocklist::new();
         running
             .load_all(&[&tier, &threats], &[] as &[&Path])
+            .outcome
             .unwrap();
         assert!(
             running
                 .load_all(&[&tier, &missing], &[] as &[&Path])
+                .outcome
                 .is_err()
         );
         assert_eq!(
@@ -392,17 +489,17 @@ mod tests {
         let none: &[&Path] = &[];
 
         let list = Blocklist::new();
-        assert_eq!(list.load_all(&[&full], none).unwrap(), 1);
+        assert_eq!(list.load_all(&[&full], none).outcome.unwrap(), 1);
         assert!(matches!(
-            list.load_all(&[&full], &[&oversized]),
+            list.load_all(&[&full], &[&oversized]).outcome,
             Err(BlocklistError::TooLarge { .. })
         ));
         assert!(matches!(
-            list.load_all(&[&oversized], none),
+            list.load_all(&[&oversized], none).outcome,
             Err(BlocklistError::TooLarge { .. })
         ));
         assert_eq!(list.lookup("ads.example.com"), Verdict::Blocked);
-        assert_eq!(list.load_all(&[&full], &[&at_limit]).unwrap(), 1);
+        assert_eq!(list.load_all(&[&full], &[&at_limit]).outcome.unwrap(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -455,15 +552,34 @@ mod tests {
             std::fs::write(dir.join("tier.prev.txt"), "ads.example.com\n").unwrap();
 
             let fresh = Blocklist::new();
-            let _ = fresh.load_all(&[&tier, &threats], none);
+            let load = fresh.load_all(&[&tier, &threats], none);
             assert_eq!(
                 fresh.lookup("ads.example.com"),
                 Verdict::Blocked,
                 "a {damage} list must be replaced by its backup at startup"
             );
             assert_eq!(fresh.lookup("phish.example.net"), Verdict::Blocked);
+            assert_eq!(load.outcome.unwrap(), 2);
+            assert_eq!(
+                load.restored.len(),
+                1,
+                "a {damage} list's backup is reported"
+            );
+            assert!(load.restored[0].to_string().contains("tier.prev.txt"));
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Should not change: the backup's name is the one the daily update writes.
+    #[test]
+    fn the_backup_is_where_the_updater_keeps_it() {
+        let script = include_str!("../../deploy/update-blocklists.sh");
+        assert!(script.contains(r#"cp -p "$target" "$DIR/$name.prev.txt""#));
+        assert!(script.contains(r#"target="$DIR/$name.txt""#));
+        assert_eq!(
+            backup_path(Path::new("/lists/hagezi-main.txt")),
+            Path::new("/lists/hagezi-main.prev.txt")
+        );
     }
 
     /// Should change: nothing.
@@ -478,7 +594,9 @@ mod tests {
         let none: &[&Path] = &[];
 
         let fresh = Blocklist::new();
-        assert!(fresh.load_all(&[&tier], none).is_err());
+        let load = fresh.load_all(&[&tier], none);
+        assert!(matches!(load.outcome, Err(BlocklistError::NoBackup { .. })));
+        assert!(load.restored.is_empty());
         assert_eq!(fresh.lookup("ads.example.com"), Verdict::Unavailable);
 
         std::fs::write(&tier, "ads.example.com\n").unwrap();
@@ -502,9 +620,11 @@ mod tests {
         let none: &[&Path] = &[];
 
         let running = Blocklist::new();
-        running.load_all(&[&tier, &threats], none).unwrap();
+        running.load_all(&[&tier, &threats], none).outcome.unwrap();
         std::fs::write(&threats, "# emptied\n").unwrap();
-        let _ = running.load_all(&[&tier, &threats], none);
+        let load = running.load_all(&[&tier, &threats], none);
+        assert!(matches!(load.outcome, Err(BlocklistError::Empty { .. })));
+        assert!(load.restored.is_empty());
         assert_eq!(
             running.lookup("phish.example.net"),
             Verdict::Blocked,
