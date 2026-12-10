@@ -113,6 +113,10 @@ pub enum EventKind {
     /// The daily update downloaded a list with under half the entries of the one in use and
     /// set it aside, so the one in use keeps blocking. `detail` names the list and the count.
     BlocklistHeld,
+    /// When the service started, a blocklist could not be used, so the previous version the
+    /// daily update keeps beside it was loaded instead and blocking continued. `detail` names
+    /// the list and why.
+    BlocklistRestored,
     /// The allowlist could not be read (a missing file does not count) — domains the user
     /// allowed may be blocked again during this window.
     AllowlistFailed,
@@ -138,13 +142,14 @@ pub enum EventKind {
 /// Every event kind. A new kind must be added here or the weekly summary will not
 /// recognize it. Used by [`EventKind::from_wire`], which has a test guarding against
 /// omissions.
-const ALL_EVENT_KINDS: [EventKind; 13] = [
+const ALL_EVENT_KINDS: [EventKind; 14] = [
     EventKind::Started,
     EventKind::Stopped,
     EventKind::BlocklistLoaded,
     EventKind::BlocklistFailed,
     EventKind::BlocklistKept,
     EventKind::BlocklistHeld,
+    EventKind::BlocklistRestored,
     EventKind::AllowlistFailed,
     EventKind::UpstreamsDown,
     EventKind::UpstreamsRecovered,
@@ -165,6 +170,7 @@ impl EventKind {
             Self::BlocklistFailed => "blocklist-failed",
             Self::BlocklistKept => "blocklist-kept",
             Self::BlocklistHeld => "blocklist-held",
+            Self::BlocklistRestored => "blocklist-restored",
             Self::AllowlistFailed => "allowlist-failed",
             Self::UpstreamsDown => "upstreams-down",
             Self::UpstreamsRecovered => "upstreams-recovered",
@@ -200,6 +206,10 @@ impl EventKind {
                 "a blocklist update had under half the entries of the list in use, so it was set \
                  aside and blocking continued with the list in use; phylode status says how to \
                  use it anyway"
+            }
+            Self::BlocklistRestored => {
+                "a blocklist could not be used when the service started, so the previous version \
+                 the daily update kept was used and blocking continued"
             }
             Self::AllowlistFailed => {
                 "allowlist could not be read; domains you allowed may have been blocked again \
@@ -238,6 +248,8 @@ impl EventKind {
             | Self::BlocklistKept
             // The list in use keeps blocking; only the update waits.
             | Self::BlocklistHeld
+            // An earlier version of the list blocks almost everything the damaged one did.
+            | Self::BlocklistRestored
             | Self::UpstreamsRecovered
             | Self::RecordsDropped
             // This blocks more than usual, not less; protection is not interrupted.
