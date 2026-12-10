@@ -418,6 +418,102 @@ mod tests {
         assert_eq!(limit.parse::<u64>().unwrap(), MAX_LIST_BYTES);
     }
 
+    /// A folder of its own for one test, emptied first.
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("phylode-bl-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Should change: when the service starts and a list file is missing, emptied or too
+    /// large, the copy the daily update kept beside it (`<name>.prev.txt`) is used, so its
+    /// domains are blocked.
+    /// Should not change: the other lists load as before.
+    #[test]
+    fn at_startup_a_damaged_list_is_replaced_by_its_backup() {
+        let dir = scratch("backup");
+        let threats = dir.join("threats.txt");
+        std::fs::write(&threats, "phish.example.net\n").unwrap();
+        let none: &[&Path] = &[];
+
+        type Damage = fn(&Path);
+        let damages: [(&str, Damage); 3] = [
+            ("missing", |_| {}),
+            ("emptied", |path| std::fs::write(path, "").unwrap()),
+            ("too large", |path| {
+                std::fs::File::create(path)
+                    .unwrap()
+                    .set_len(MAX_LIST_BYTES + 1)
+                    .unwrap()
+            }),
+        ];
+        for (damage, apply) in damages {
+            let tier = dir.join("tier.txt");
+            let _ = std::fs::remove_file(&tier);
+            apply(&tier);
+            std::fs::write(dir.join("tier.prev.txt"), "ads.example.com\n").unwrap();
+
+            let fresh = Blocklist::new();
+            let _ = fresh.load_all(&[&tier, &threats], none);
+            assert_eq!(
+                fresh.lookup("ads.example.com"),
+                Verdict::Blocked,
+                "a {damage} list must be replaced by its backup at startup"
+            );
+            assert_eq!(fresh.lookup("phish.example.net"), Verdict::Blocked);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Should change: nothing.
+    /// Should not change: with the list and its backup both unusable and no other list, the
+    /// service starts with nothing loaded and allows everything; once the list is repaired,
+    /// the next load blocks again.
+    #[test]
+    fn with_no_usable_backup_everything_is_allowed_until_the_list_returns() {
+        let dir = scratch("no-backup");
+        let tier = dir.join("tier.txt");
+        std::fs::write(dir.join("tier.prev.txt"), "").unwrap();
+        let none: &[&Path] = &[];
+
+        let fresh = Blocklist::new();
+        assert!(fresh.load_all(&[&tier], none).is_err());
+        assert_eq!(fresh.lookup("ads.example.com"), Verdict::Unavailable);
+
+        std::fs::write(&tier, "ads.example.com\n").unwrap();
+        let _ = fresh.load_all(&[&tier], none);
+        assert_eq!(fresh.lookup("ads.example.com"), Verdict::Blocked);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Should change: a list file emptied while the service runs no longer shrinks what is
+    /// blocked; the list already loaded stays whole, as for any other damaged file.
+    /// Should not change: the backup is not used while a list is loaded, because the loaded
+    /// one is newer.
+    #[test]
+    fn while_running_a_damaged_list_keeps_the_loaded_one_whole() {
+        let dir = scratch("running");
+        let tier = dir.join("tier.txt");
+        let threats = dir.join("threats.txt");
+        std::fs::write(&tier, "ads.example.com\n").unwrap();
+        std::fs::write(&threats, "phish.example.net\n").unwrap();
+        std::fs::write(dir.join("threats.prev.txt"), "old.example.org\n").unwrap();
+        let none: &[&Path] = &[];
+
+        let running = Blocklist::new();
+        running.load_all(&[&tier, &threats], none).unwrap();
+        std::fs::write(&threats, "# emptied\n").unwrap();
+        let _ = running.load_all(&[&tier, &threats], none);
+        assert_eq!(
+            running.lookup("phish.example.net"),
+            Verdict::Blocked,
+            "an emptied list must not shrink the list already loaded"
+        );
+        assert_eq!(running.lookup("old.example.org"), Verdict::Allowed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn several_domains_on_one_line_are_all_collected() {
         let mut out = HashSet::new();
