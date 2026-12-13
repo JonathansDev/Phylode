@@ -1,17 +1,22 @@
 name: Release
 
-# A version tag (1.2.0, no leading v) builds the Apple silicon program on a macOS runner,
+# A version tag builds the Apple silicon program on a macOS runner,
 # attaches the archive Homebrew downloads and two checksums to a GitHub release, and publishes
 # the formula to JonathansDev/homebrew-tap. Started by hand, it builds and checks the same
 # files and keeps them as an artifact, publishing nothing.
 #
 # The two checksums: the archive's, which the formula pins for Homebrew, and the program's,
 # which the upgrade helper on each Mac checks Homebrew's copy against before running it.
-# The release notes are the tag's message: `git tag -a 1.2.0` and write them there.
+# The release notes are the tag's message: `git tag -a 1.0` and write them there.
+#
+# The tag is Cargo.toml's version without a leading v and without a trailing .0 (1.0.0 is
+# tagged 1.0, 1.0.1 stays 1.0.1); the files keep the full version in their names. What
+# breaks if you change it: the upgrade helper fetches checksums from this tag
+# (`checksum_url` in src/upgrade/mod.rs), so the two must name releases the same way.
 
 on:
   push:
-    tags: ["[0-9]+.[0-9]+.[0-9]+"]
+    tags: ["[0-9]+.[0-9]+", "[0-9]+.[0-9]+.[0-9]+"]
   workflow_dispatch:
 
 # Only this workflow may write: it creates the release.
@@ -47,8 +52,9 @@ jobs:
           version=$(sed -nE 's/^version = "(.+)"$/\1/p' Cargo.toml | head -1)
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
             || { echo "::error::Cargo.toml's version $version is not a plain release number"; exit 1; }
-          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "$version" ]; then
-            echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml's version $version"; exit 1
+          tag="${version%.0}"
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "$tag" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml's version $version, which is tagged $tag"; exit 1
           fi
           bin=target/release/phylode
           [ "$($bin --version)" = "Phylode $version" ] \
@@ -60,6 +66,7 @@ jobs:
           codesign -dv "$bin" 2>&1 | tee /dev/stderr | grep -q 'Signature=adhoc' \
             || { echo "::error::the program has no ad-hoc signature, so macOS will not run it"; exit 1; }
           echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "TAG=$tag" >> "$GITHUB_ENV"
 
       - name: Package the archive, both checksums and the formula
         run: |
@@ -70,7 +77,7 @@ jobs:
           tar -C "$staging" -czf "$out/$archive" phylode
           ( cd "$staging" && shasum -a 256 phylode > "$out/phylode-$VERSION-arm64.bin.sha256" )
           ( cd "$out" && shasum -a 256 "$archive" > "$archive.sha256" )
-          url="https://github.com/JonathansDev/Phylode/releases/download/$VERSION/$archive"
+          url="https://github.com/JonathansDev/Phylode/releases/download/$TAG/$archive"
           sha=$(cut -d' ' -f1 "$out/$archive.sha256")
           sed -e "s|@URL@|$url|" -e "s|@VERSION@|$VERSION|" -e "s|@SHA256@|$sha|" \
             .github/homebrew/phylode.rb > "$out/phylode.rb"
@@ -93,7 +100,7 @@ jobs:
           if grep -n '@[A-Z0-9]*@' "$formula"; then echo "::error::the formula has a value left unfilled"; exit 1; fi
           grep -q "sha256 \"$(cut -d' ' -f1 "$out/$archive.sha256")\"" "$formula" \
             || { echo "::error::the formula pins another archive"; exit 1; }
-          grep -q "url \"https://github.com/JonathansDev/Phylode/releases/download/$VERSION/$archive\"" "$formula" \
+          grep -q "url \"https://github.com/JonathansDev/Phylode/releases/download/$TAG/$archive\"" "$formula" \
             || { echo "::error::the formula downloads from elsewhere"; exit 1; }
           grep -q 'sudo #{opt_bin}/phylode install' "$formula" \
             || { echo "::error::the formula does not print the first install command"; exit 1; }
@@ -110,7 +117,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           out="$RUNNER_TEMP/release"
-          gh release create "$VERSION" --verify-tag --notes-from-tag --title "Phylode $VERSION" \
+          gh release create "$TAG" --verify-tag --notes-from-tag --title "Phylode $TAG" \
             "$out/phylode-$VERSION-arm64.tar.gz" \
             "$out/phylode-$VERSION-arm64.tar.gz.sha256" \
             "$out/phylode-$VERSION-arm64.bin.sha256"

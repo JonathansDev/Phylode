@@ -55,6 +55,15 @@ const O_NONBLOCK: i32 = 0x0000_0004;
 pub struct Version([u32; 3]);
 
 impl Version {
+    /// The release tag this version is published under on GitHub: the version without a
+    /// trailing `.0` (1.0.0 is tagged 1.0), as `release.yml` requires of every tag.
+    fn tag(self) -> String {
+        match self.0 {
+            [major, minor, 0] => format!("{major}.{minor}"),
+            _ => self.to_string(),
+        }
+    }
+
     pub fn parse(text: &str) -> Option<Self> {
         let mut parts = [0u32; 3];
         let mut fields = text.split('.');
@@ -282,11 +291,21 @@ fn copy_program(from: &Path, to: &Path) -> Result<(), CopyError> {
     write().map_err(|error| CopyError::Io(to.to_path_buf(), error))
 }
 
+/// Where `version`'s program checksum is published: under the release's tag, in the file
+/// `release.yml` names with the full version. What breaks if you change it: the address must
+/// match what `release.yml` uploads, or every upgrade is refused for a missing checksum.
+fn checksum_url(version: Version) -> String {
+    format!(
+        "{CHECKSUM_URL_PREFIX}/{}/phylode-{version}-arm64.bin.sha256",
+        version.tag()
+    )
+}
+
 /// The SHA-256 published for `version`'s program, or `None` when it could not be fetched or
 /// is not a checksum. Fetched with the system's curl, HTTPS only, from the release download
 /// address rather than GitHub's API, which limits how often it may be asked.
 fn fetch_checksum(version: Version) -> Option<[u8; 32]> {
-    let url = format!("{CHECKSUM_URL_PREFIX}/{version}/phylode-{version}-arm64.bin.sha256");
+    let url = checksum_url(version);
     let protocols = if CHECKSUM_URL_PREFIX.starts_with("https://") {
         "=https"
     } else {
@@ -512,6 +531,39 @@ mod tests {
         assert_eq!(parse_checksum(&format!("{}zz", "0f".repeat(31))), None);
         assert_eq!(parse_checksum("<html>Not Found</html>"), None);
         assert_eq!(parse_checksum(""), None);
+    }
+
+    /// Should change: a version whose last part is 0 is released under a tag without it, as
+    /// the shared version rule names releases (1.0, not 1.0.0).
+    /// Should not change: any other version's tag keeps all three parts.
+    #[test]
+    fn a_release_tag_drops_a_trailing_zero() {
+        for (version, tag) in [
+            ("1.0.0", "1.0"),
+            ("1.2.0", "1.2"),
+            ("0.5.0", "0.5"),
+            ("2.0.0", "2.0"),
+            ("1.0.1", "1.0.1"),
+            ("0.4.12", "0.4.12"),
+            ("10.20.30", "10.20.30"),
+        ] {
+            assert_eq!(Version::parse(version).unwrap().tag(), tag);
+        }
+    }
+
+    /// Should change: the checksum is fetched from the release's tag, which drops a trailing
+    /// .0, while the file name keeps the full version the release workflow gives it.
+    /// Should not change: the address starts with the compiled-in prefix.
+    #[test]
+    fn the_checksum_address_uses_the_tag_and_the_full_version() {
+        assert_eq!(
+            checksum_url(Version::parse("1.0.0").unwrap()),
+            format!("{CHECKSUM_URL_PREFIX}/1.0/phylode-1.0.0-arm64.bin.sha256")
+        );
+        assert_eq!(
+            checksum_url(Version::parse("1.0.1").unwrap()),
+            format!("{CHECKSUM_URL_PREFIX}/1.0.1/phylode-1.0.1-arm64.bin.sha256")
+        );
     }
 
     /// Release builds fetch from GitHub; only a test build may point anywhere else.

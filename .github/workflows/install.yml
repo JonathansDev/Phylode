@@ -804,7 +804,7 @@ jobs:
           cp "$PHYLODE_TEST_WORK/bin/$V0" "$PHYLODE_TEST_WORK/bin/$v4"
           n=$(bash $t lines)
           bash $t offer "$v4"
-          rm "$PHYLODE_TEST_WORK/checksums/$v4/phylode-$v4-arm64.bin.sha256"
+          rm "$PHYLODE_TEST_WORK/checksums/${v4%.0}/phylode-$v4-arm64.bin.sha256"
           brew upgrade jonathansdev/tap/phylode
           bash $t wait "$n"
           tail -1 /usr/local/libexec/phylode/history.tsv \

@@ -94,7 +94,8 @@ Run this once before starting work and put the result in the first paragraph of 
   that read checksums from a folder on the runner instead of GitHub (`src/build.rs`,
   `.github/scripts/homebrew-test.sh`). `commits.yml` checks every new commit's
   message against "Commits and pushes" below (`.github/scripts/check-commit-messages.sh`).
-  `release.yml` runs on a version tag (`1.2.0`, no `v`): it builds the Apple silicon
+  `release.yml` runs on a version tag: `Cargo.toml`'s version with no `v` and no trailing
+  `.0` (`1.0.0` is tagged `1.0`, `1.0.1` stays `1.0.1`). It builds the Apple silicon
   program, attaches it with its checksums to the release, and publishes the formula
   (`.github/homebrew/phylode.rb`) to `JonathansDev/homebrew-tap`; started by hand, it only
   builds and checks them. `published.yml`, started by hand after each release, installs from

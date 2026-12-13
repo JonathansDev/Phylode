@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       from:
-        description: "An earlier release to upgrade from, such as 1.2.0 (empty: install the latest only)"
+        description: "An earlier release to upgrade from, as its full version such as 1.0.0 (empty: install the latest only)"
         required: false
         default: ""
 
@@ -50,10 +50,13 @@ jobs:
         if: env.FROM != ''
         run: |
           [[ "$FROM" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::$FROM is not a release number"; exit 1; }
+          # Releases live under their tag, the version without a trailing .0 (release.yml).
+          from_tag="${FROM%.0}"; latest_tag="${LATEST%.0}"
           sha=$(curl -fsSL --proto =https --proto-redir =https --tlsv1.2 \
-            "https://github.com/JonathansDev/Phylode/releases/download/$FROM/phylode-$FROM-arm64.tar.gz.sha256" | cut -d' ' -f1)
+            "https://github.com/JonathansDev/Phylode/releases/download/$from_tag/phylode-$FROM-arm64.tar.gz.sha256" | cut -d' ' -f1)
           [[ "$sha" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::no archive checksum published for $FROM"; exit 1; }
-          sed -i '' -e "s/${LATEST//./\\.}/$FROM/g" -e "s/sha256 \"[0-9a-f]*\"/sha256 \"$sha\"/" "$TAP/Formula/phylode.rb"
+          sed -i '' -e "s|/download/${latest_tag//./\\.}/|/download/$from_tag/|" \
+            -e "s/${LATEST//./\\.}/$FROM/g" -e "s/sha256 \"[0-9a-f]*\"/sha256 \"$sha\"/" "$TAP/Formula/phylode.rb"
           grep -E '^  (url|version|sha256) ' "$TAP/Formula/phylode.rb"
 
       - name: brew install by its full name, then the line Homebrew prints

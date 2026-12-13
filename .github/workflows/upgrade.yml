@@ -33,25 +33,36 @@ jobs:
 
       # The user's folder is a clone whose main is the code under test, so the README's
       # `git pull` brings exactly this change. The previous release is the newest tag before it.
+      # Before the first release there is no previous release to upgrade from; the steps below
+      # then skip, and this job passes with a note instead of failing on a missing tag.
       - name: Make a user's folder on the previous release
         run: |
           git switch -q -C main
-          prev=$(git describe --tags --abbrev=0 HEAD~1)
+          if ! prev=$(git describe --tags --abbrev=0 HEAD~1 2>/dev/null); then
+            echo "::notice::no release before this commit, so there is no upgrade to test"
+            echo "NO_PREVIOUS=1" >> "$GITHUB_ENV"
+            exit 0
+          fi
           next=$(sed -nE 's/^version = "(.+)"$/\1/p' Cargo.toml | head -1)
-          echo "upgrading from $prev to $next"
+          # A tag drops a trailing .0 (release.yml), so tag 1.0 is version 1.0.0.
+          prev_version="${prev#v}"
+          [[ "$prev_version" =~ ^[0-9]+\.[0-9]+$ ]] && prev_version="$prev_version.0"
+          echo "upgrading from $prev ($prev_version) to $next"
           git clone -q "$GITHUB_WORKSPACE" "$RUNNER_TEMP/user"
           git -C "$RUNNER_TEMP/user" checkout -q "$prev"
           echo "PREV=$prev" >> "$GITHUB_ENV"
+          echo "PREV_VERSION=$prev_version" >> "$GITHUB_ENV"
           echo "NEXT=$next" >> "$GITHUB_ENV"
 
       - name: Install the previous release as its notes say
+        if: env.NO_PREVIOUS != '1'
         working-directory: ${{ runner.temp }}/user
         run: |
           cargo build --release
           sudo ./target/release/phylode install
           phylode --version | tee "$RUNNER_TEMP/before"
-          grep -qx "Phylode ${PREV#v}" "$RUNNER_TEMP/before" \
-            || { echo "::error::expected Phylode ${PREV#v} after installing $PREV"; exit 1; }
+          grep -qx "Phylode $PREV_VERSION" "$RUNNER_TEMP/before" \
+            || { echo "::error::expected Phylode $PREV_VERSION after installing $PREV"; exit 1; }
           dig @127.0.0.1 apple.com +short +time=3 +tries=2 | grep -E '^[0-9.]+$' \
             || { echo "::error::$PREV does not answer"; exit 1; }
 
@@ -59,6 +70,7 @@ jobs:
       # what this checks. What breaks if you change it: the "From source" subheading under
       # "Update Phylode" and the first bash block under it are how the steps are found.
       - name: Update with the README's steps, exactly as written
+        if: env.NO_PREVIOUS != '1'
         working-directory: ${{ runner.temp }}/user
         run: |
           awk '/^## Update Phylode/{u=1} u && /^### From source/{s=1} s && /^```bash/{b=1; next} b && /^```/{exit} b' \
@@ -68,6 +80,7 @@ jobs:
           bash -euxo pipefail "$RUNNER_TEMP/steps.sh"
 
       - name: The new version is installed and answering
+        if: env.NO_PREVIOUS != '1'
         run: |
           phylode --version | tee "$RUNNER_TEMP/after"
           grep -qx "Phylode $NEXT" "$RUNNER_TEMP/after" \
@@ -78,7 +91,7 @@ jobs:
             || { echo "::error::not blocking after the update"; exit 1; }
 
       - name: Uninstall
-        if: always()
+        if: always() && env.NO_PREVIOUS != '1'
         run: sudo /usr/local/bin/phylode uninstall || true
 
   # brew upgrade from the version before to this one, with the firewall on, counting lookups

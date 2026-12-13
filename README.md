@@ -179,9 +179,10 @@ cargo build --release
 sudo ./target/release/phylode install
 ```
 
-`git switch main` matters if you installed a release with `git checkout v…`: that leaves the
-folder on no branch, and `git pull` alone stops with "You are not currently on a branch". To
-stay on releases instead, run `git fetch --tags` and `git checkout` the new version's tag.
+`git switch main` matters if you installed a release by checking out its tag (such as
+`git checkout 1.0`): that leaves the folder on no branch, and `git pull` alone stops with
+"You are not currently on a branch". To stay on releases instead, run `git fetch --tags` and
+`git checkout` the new version's tag.
 
 ### Either way
 
@@ -196,16 +197,7 @@ installed for another reason is tried again the next day. `phylode status` shows
 version is installed, where it came from and how the last upgrade went.
 
 An update never rewrites `/usr/local/etc/phylode.conf`, so a new default reaches only new
-installs. Copies first installed with 1.2.0 or earlier use Quad9's `9.9.9.9` as the backup
-upstream server, a service that blocks malicious domains itself: a domain it blocks comes
-back as "no such name", and Phylode can't tell you which list blocked it. To use Quad9's
-service that blocks nothing, as new installs do, change that line in the file to
-
-```
-upstream = "https 9.9.9.10 dns10.quad9.net"
-```
-
-and run `sudo phylode install`.
+installs.
 
 ## If something goes wrong
 
@@ -263,9 +255,9 @@ browsing history of everyone on your network, and your settings.
 
 ## Project status
 
-The current version is 1.2.0; `main` is tested on every change and may be ahead of it.
+The current version is 1.0; `main` is tested on every change and may be ahead of it.
 It's about 13,000 lines of Rust with 12 direct dependencies (181 packages in `Cargo.lock`)
-and 323 tests. Four entry points — packets from devices, packets from upstream servers,
+and 325 tests. Four entry points — packets from devices, packets from upstream servers,
 the blocklist parser and the configuration parser — are fuzzed by a GitHub Actions
 workflow. With the strictest lists loaded (about 760,000 domains), Phylode peaked at
 132 MB of memory while reloading them and answering 5003 devices at once; the answer

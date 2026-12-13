@@ -46,15 +46,17 @@ case "${1:-}" in
   offer)
     version="$2"
     dir="$work/offer/$version"
-    mkdir -p "$dir" "$checksums/$version"
+    # GitHub keeps each release under its tag, the version without a trailing .0.
+    published="$checksums/${version%.0}"
+    mkdir -p "$dir" "$published"
     cp "$work/bin/$version" "$dir/phylode"
-    ( cd "$dir" && shasum -a 256 phylode > "$checksums/$version/phylode-$version-arm64.bin.sha256" )
+    ( cd "$dir" && shasum -a 256 phylode > "$published/phylode-$version-arm64.bin.sha256" )
     if [ "${3:-}" = tamper ]; then
       offset=4096
       byte=$(xxd -s "$offset" -l 1 -p "$dir/phylode")
       printf "$(printf '\\x%02x' $(( 0x$byte ^ 0xff )))" \
         | dd of="$dir/phylode" bs=1 seek="$offset" conv=notrunc 2>/dev/null
-      if ( cd "$dir" && shasum -a 256 -c -s "$checksums/$version/phylode-$version-arm64.bin.sha256" ); then
+      if ( cd "$dir" && shasum -a 256 -c -s "$published/phylode-$version-arm64.bin.sha256" ); then
         echo "::error::the tampered program still matches its checksum"; exit 1
       fi
     fi
