@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::config::JournalDetail;
 
@@ -33,6 +33,16 @@ const CHANNEL_CAPACITY: usize = 4096;
 /// What breaks if you change it: with none, a flood of queries fills the channel and the event
 /// saying why the service restarted, or that every upstream failed, is the one dropped.
 const EVENT_RESERVE: usize = 256;
+
+/// The longest [`Journal::exit`] waits for the journal to reach disk. What breaks if you
+/// change it: launchd kills a stopping service after 20 seconds (`ExitTimeOut` in
+/// `man launchd.plist`), so this must stay comfortably shorter; and it must stay longer than
+/// one write of a full channel, or the event saying why the service ended is lost.
+const EXIT_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a flush waits before trying a full channel again. What breaks if you change it:
+/// much longer and an exit waits past the moment the writer made room; much shorter spins.
+const FLUSH_RETRY: Duration = Duration::from_millis(10);
 
 /// How a query was ultimately handled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -301,9 +311,14 @@ pub enum Entry {
 }
 
 /// The journal handle. Cloning is cheap; clones share one channel.
+///
+/// There is always one: when the journal folder cannot be opened the service runs with
+/// [`Journal::disabled`], which writes nowhere, so no caller has to ask whether a journal
+/// exists before recording something.
 #[derive(Clone, Debug)]
 pub struct Journal {
-    sender: SyncSender<Entry>,
+    /// `None` for [`Journal::disabled`].
+    sender: Option<SyncSender<Entry>>,
     dropped: Arc<AtomicU64>,
     /// Query records in the channel, so they can be kept out of the events' reserve.
     queued: Arc<AtomicUsize>,
@@ -333,20 +348,60 @@ impl Journal {
             Arc::clone(&queued),
         )?;
         Ok(Self {
-            sender,
+            sender: Some(sender),
             dropped,
             queued,
         })
     }
 
-    /// Records something that happened to the service itself. Shares the channel with query
-    /// records but is written to a different file.
-    pub fn event(&self, kind: EventKind, detail: impl Into<String>) {
+    /// A journal that writes nowhere, for a run whose journal folder could not be opened.
+    /// Events still reach the system log through [`Journal::event`].
+    pub fn disabled() -> Self {
+        Self {
+            sender: None,
+            dropped: Arc::default(),
+            queued: Arc::default(),
+        }
+    }
+
+    /// Whether this journal writes to disk; `false` only for [`Journal::disabled`].
+    pub fn is_open(&self) -> bool {
+        self.sender.is_some()
+    }
+
+    /// Records something that happened to the service itself: `log` goes to the system log
+    /// at once, and `kind` with `detail` to the event journal, which shares the channel with
+    /// query records but is written to a different file.
+    ///
+    /// What breaks if you change it: this is the one way to record a service event. Writing
+    /// the log line and the journal line separately lets a new event reach only one of them,
+    /// and the weekly summary reads only the journal.
+    pub fn event(&self, kind: EventKind, detail: impl Into<String>, log: std::fmt::Arguments<'_>) {
+        crate::log_line!("{log}");
         self.send(Entry::Event(Event {
             at: SystemTime::now(),
             kind,
             detail: detail.into(),
         }));
+    }
+
+    /// Waits up to five seconds (`EXIT_FLUSH_TIMEOUT`) for everything recorded so far to reach
+    /// disk, then ends the process with `code`. Used by every path that exits on purpose: the
+    /// stop signal and the self health check's restart.
+    ///
+    /// What breaks if you change it: `process::exit` runs no destructors and does not close
+    /// the channel, so exiting any other way loses the event that says why the service ended.
+    /// It blocks the calling thread on purpose: the health check exits because the service
+    /// stopped answering, when async timers may not run.
+    pub fn exit(&self, code: i32) -> ! {
+        if !self.flush_blocking(EXIT_FLUSH_TIMEOUT) {
+            crate::log_line!(
+                "Warning: the journal did not finish writing within {} seconds; the last few \
+                 records may be lost",
+                EXIT_FLUSH_TIMEOUT.as_secs()
+            );
+        }
+        std::process::exit(code);
     }
 
     /// Drops a record into the channel. **This function never touches the disk and never
@@ -362,9 +417,13 @@ impl Journal {
         }
     }
 
-    /// Whether the entry went into the channel.
+    /// Whether the entry went into the channel. A disabled journal takes nothing and counts
+    /// nothing, since no writer is there to report the count.
     fn send(&self, entry: Entry) -> bool {
-        match self.sender.try_send(entry) {
+        let Some(sender) = self.sender.as_ref() else {
+            return false;
+        };
+        match sender.try_send(entry) {
             Ok(()) => true,
             // The channel is full, or the writer thread is gone. Drop this one and count
             // it — stalling queries would be the worse outcome.
@@ -376,18 +435,35 @@ impl Journal {
     }
 
     /// Writes everything queued up to this moment to disk and returns once it is done;
-    /// returns `false` if it waits longer than `timeout`.
+    /// returns `false` if that takes longer than `timeout`, the full channel included. A
+    /// disabled journal has nothing to write and returns `true` at once.
     ///
-    /// Use before exiting the process. What breaks if you change it: `process::exit` runs
-    /// no destructors and does not close the channel, so exiting without this step loses
-    /// the last batch (up to [`FLUSH_INTERVAL`] worth) of records.
-    /// It blocks the calling thread; wrap it in `spawn_blocking` inside async code.
+    /// Use before exiting the process (see [`Journal::exit`]). What breaks if you change it:
+    /// `process::exit` runs no destructors and does not close the channel, so exiting without
+    /// this step loses the last batch (up to [`FLUSH_INTERVAL`] worth) of records. The wait
+    /// must stay bounded even when the writer is stuck, because the self health check exits
+    /// through here.
+    /// It blocks the calling thread.
     pub fn flush_blocking(&self, timeout: Duration) -> bool {
+        let Some(sender) = self.sender.as_ref() else {
+            return true;
+        };
+        let deadline = Instant::now() + timeout;
         let (done, finished) = std::sync::mpsc::channel();
-        if self.sender.send(Entry::Flush(done)).is_err() {
-            return false;
+        let mut flush = Entry::Flush(done);
+        loop {
+            match sender.try_send(flush) {
+                Ok(()) => break,
+                Err(TrySendError::Full(entry)) if Instant::now() < deadline => {
+                    flush = entry;
+                    std::thread::sleep(FLUSH_RETRY);
+                }
+                Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => return false,
+            }
         }
-        finished.recv_timeout(timeout).is_ok()
+        finished
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .is_ok()
     }
 
     /// How many records have been dropped so far. The writer thread turns this count into
@@ -663,7 +739,11 @@ mod tests {
             JournalDetail::All,
         )
         .unwrap();
-        journal.event(EventKind::Stopped, "received stop signal");
+        journal.event(
+            EventKind::Stopped,
+            "received stop signal",
+            format_args!("Received stop signal"),
+        );
 
         assert!(journal.flush_blocking(Duration::from_secs(1)));
         let events: String = std::fs::read_dir(&dir)
@@ -681,11 +761,51 @@ mod tests {
         let (sender, receiver) = sync_channel(1);
         drop(receiver);
         let orphan = Journal {
-            sender,
+            sender: Some(sender),
             dropped: Arc::new(AtomicU64::new(0)),
             queued: Arc::new(AtomicUsize::new(0)),
         };
         assert!(!orphan.flush_blocking(Duration::from_millis(100)));
+    }
+
+    /// Should change: a flush gives up once its time is spent even when the channel stays
+    /// full, because the self health check exits through it while the writer may be stuck.
+    /// Should not change: it still reports that it did not finish.
+    #[test]
+    fn a_flush_into_a_full_channel_gives_up_at_its_deadline() {
+        let (sender, receiver) = sync_channel(1);
+        let journal = Journal {
+            sender: Some(sender),
+            dropped: Arc::new(AtomicU64::new(0)),
+            queued: Arc::new(AtomicUsize::new(0)),
+        };
+        journal.record(record("a.example.com", Disposition::Allowed));
+
+        let started = Instant::now();
+        assert!(!journal.flush_blocking(Duration::from_millis(200)));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "took {:?}",
+            started.elapsed()
+        );
+        drop(receiver);
+    }
+
+    /// Should change: with no journal folder, recording takes nothing and counts nothing, and
+    /// a flush has nothing to wait for.
+    /// Should not change: no call panics or blocks.
+    #[test]
+    fn a_disabled_journal_takes_nothing_and_flushes_at_once() {
+        let journal = Journal::disabled();
+        assert!(!journal.is_open());
+        journal.record(record("a.example.com", Disposition::Allowed));
+        journal.event(
+            EventKind::Unresponsive,
+            "no response",
+            format_args!("No response"),
+        );
+        assert_eq!(journal.dropped(), 0);
+        assert!(journal.flush_blocking(Duration::ZERO));
     }
 
     /// Should change: Domains writes every device as 0.0.0.0; Zero keeps only the day and the
@@ -851,7 +971,7 @@ mod tests {
     fn a_full_channel_drops_and_counts_rather_than_blocking() {
         let (sender, receiver) = sync_channel(1);
         let journal = Journal {
-            sender,
+            sender: Some(sender),
             dropped: Arc::new(AtomicU64::new(0)),
             queued: Arc::new(AtomicUsize::new(0)),
         };
@@ -885,7 +1005,7 @@ mod tests {
     fn a_query_flood_leaves_room_for_service_events() {
         let (sender, receiver) = sync_channel(CHANNEL_CAPACITY);
         let journal = Journal {
-            sender,
+            sender: Some(sender),
             dropped: Arc::new(AtomicU64::new(0)),
             queued: Arc::new(AtomicUsize::new(0)),
         };
@@ -893,7 +1013,11 @@ mod tests {
             journal.record(record("a.example.com", Disposition::Allowed));
         }
         assert_eq!(journal.dropped(), EVENT_RESERVE as u64);
-        journal.event(EventKind::Unresponsive, "no response");
+        journal.event(
+            EventKind::Unresponsive,
+            "no response",
+            format_args!("No response"),
+        );
         assert_eq!(
             journal.dropped(),
             EVENT_RESERVE as u64,

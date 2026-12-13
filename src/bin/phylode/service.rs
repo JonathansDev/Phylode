@@ -119,12 +119,12 @@ async fn run(config: Config) -> Result<(), String> {
         zone.clone(),
         config.journal(),
     ) {
-        Ok(journal) => Some(journal),
+        Ok(journal) => journal,
         Err(error) => {
             log_line!(
                 "Warning: the query journal could not be opened; this run will not be journalled: {error}"
             );
-            None
+            Journal::disabled()
         }
     };
 
@@ -134,18 +134,15 @@ async fn run(config: Config) -> Result<(), String> {
         plural(conductor.len(), "upstream", "upstreams"),
         config.cache_capacity()
     );
-    log_line!(
-        "Journalling to {}, kept {} days",
-        config.journal_dir().display(),
-        config.journal_retention_days()
+    journal.event(
+        EventKind::Started,
+        journal::started_detail(config.journal()),
+        format_args!(
+            "Journalling to {}, kept {} days",
+            config.journal_dir().display(),
+            config.journal_retention_days()
+        ),
     );
-
-    if let Some(journal) = journal.as_ref() {
-        journal.event(
-            EventKind::Started,
-            journal::started_detail(config.journal()),
-        );
-    }
     spawn_reloader(
         blocklist.clone(),
         allowlist.clone(),
@@ -153,7 +150,7 @@ async fn run(config: Config) -> Result<(), String> {
         journal.clone(),
     );
 
-    if journal.is_some() {
+    if journal.is_open() {
         spawn_archiver(config.clone(), zone);
     }
     spawn_shutdown(journal.clone());
@@ -171,10 +168,7 @@ async fn run(config: Config) -> Result<(), String> {
                 "at least one upstream recovered",
             )
         };
-        log_line!("{detail}");
-        if let Some(journal) = upstream_journal.as_ref() {
-            journal.event(kind, detail);
-        }
+        upstream_journal.event(kind, detail, format_args!("{detail}"));
     });
 
     // The self health check must be wired up before serving starts, and the address has to
@@ -230,11 +224,6 @@ async fn run(config: Config) -> Result<(), String> {
         .map_err(|error| format!("Service stopped: {error}"))
 }
 
-/// How long to wait for the journal to flush after a stop signal. launchd waits 20 seconds
-/// by default before killing the process (`ExitTimeOut` in `man launchd.plist`), so this
-/// must be comfortably shorter.
-const SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
-
 /// Background task: on a stop signal (the SIGTERM launchd sends when stopping the service or
 /// shutting down, or Ctrl-C in a terminal), record a "service stopped" event, wait for the
 /// journal to reach disk, then exit cleanly.
@@ -242,27 +231,17 @@ const SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 /// What breaks if you change it: without handling these signals the process is killed
 /// outright and neither the last batch of records nor the stop event survives. The boot
 /// service sets KeepAlive, so launchd still restarts it after a clean exit as configured.
-fn spawn_shutdown(journal: Option<Journal>) {
+fn spawn_shutdown(journal: Journal) {
     tokio::spawn(async move {
         let Some(reason) = wait_for_stop_signal().await else {
             return;
         };
-        log_line!("Received {reason}; flushing the journal before exiting");
-        if let Some(journal) = journal {
-            journal.event(EventKind::Stopped, format!("received {reason}"));
-            let flushed =
-                tokio::task::spawn_blocking(move || journal.flush_blocking(SHUTDOWN_FLUSH_TIMEOUT))
-                    .await
-                    .unwrap_or(false);
-            if !flushed {
-                log_line!(
-                    "Warning: the journal did not finish writing within {} seconds; the last few \
-                     records may be lost",
-                    SHUTDOWN_FLUSH_TIMEOUT.as_secs()
-                );
-            }
-        }
-        std::process::exit(0);
+        journal.event(
+            EventKind::Stopped,
+            format!("received {reason}"),
+            format_args!("Received {reason}; flushing the journal before exiting"),
+        );
+        let _ = tokio::task::spawn_blocking(move || journal.exit(0)).await;
     });
 }
 
@@ -328,12 +307,7 @@ fn spawn_archiver(config: Config, zone: LocalZone) {
 /// someone can see it. The two lists are fingerprinted separately because `phylode allow`
 /// only touches the small allowlist; reloading the million-entry blocklist for it would
 /// cost seconds of CPU and a second copy of the list in memory each time.
-fn spawn_reloader(
-    blocklist: Blocklist,
-    allowlist: Allowlist,
-    config: Config,
-    journal: Option<Journal>,
-) {
+fn spawn_reloader(blocklist: Blocklist, allowlist: Allowlist, config: Config, journal: Journal) {
     tokio::spawn(async move {
         let mut lists_seen = None;
         let mut allow_seen = None;
@@ -347,7 +321,7 @@ fn spawn_reloader(
             let held = fingerprint(held_paths.iter().map(PathBuf::as_path));
             if held_seen.as_ref() != Some(&held) {
                 held_seen = Some(held);
-                report_held(&config, journal.as_ref());
+                report_held(&config, &journal);
             }
             let lists = fingerprint(
                 config
@@ -358,13 +332,13 @@ fn spawn_reloader(
             );
             if lists_seen.as_ref() != Some(&lists) {
                 lists_seen = Some(lists);
-                reload_blocklist(&blocklist, &config, journal.as_ref()).await;
+                reload_blocklist(&blocklist, &config, &journal).await;
             }
             if let Some(path) = config.allowlist() {
                 let allow = fingerprint([path]);
                 if allow_seen.as_ref() != Some(&allow) {
                     allow_seen = Some(allow);
-                    reload_allowlist(&allowlist, path, journal.as_ref()).await;
+                    reload_allowlist(&allowlist, path, &journal).await;
                 }
             }
             tokio::time::sleep(RELOAD_INTERVAL).await;
@@ -374,21 +348,22 @@ fn spawn_reloader(
 
 /// Journals each list whose daily update is being held back, so the weekly summary shows it.
 /// Runs at start-up and whenever a held download appears, changes or goes.
-fn report_held(config: &Config, journal: Option<&Journal>) {
+fn report_held(config: &Config, journal: &Journal) {
     for list in config.blocklists() {
         let Some(entries) = held_entries(list) else {
             continue;
         };
         let name = list.file_name().unwrap_or_default().to_string_lossy();
         let detail = format!("{name}: update has {}", plural(entries, "entry", "entries"));
-        log_line!("Blocklist update set aside, under half the list in use: {detail}");
-        if let Some(journal) = journal {
-            journal.event(EventKind::BlocklistHeld, detail);
-        }
+        journal.event(
+            EventKind::BlocklistHeld,
+            &*detail,
+            format_args!("Blocklist update set aside, under half the list in use: {detail}"),
+        );
     }
 }
 
-async fn reload_blocklist(blocklist: &Blocklist, config: &Config, journal: Option<&Journal>) {
+async fn reload_blocklist(blocklist: &Blocklist, config: &Config, journal: &Journal) {
     let blocklist = blocklist.clone();
     let required: Vec<PathBuf> = config.blocklists().to_vec();
     let optional: Vec<PathBuf> = config
@@ -396,70 +371,60 @@ async fn reload_blocklist(blocklist: &Blocklist, config: &Config, journal: Optio
         .map(PathBuf::from)
         .into_iter()
         .collect();
-    let journal = journal.cloned();
+    let journal = journal.clone();
 
     let _ = tokio::task::spawn_blocking(move || {
         let load = blocklist.load_all(&required, &optional);
         for restored in &load.restored {
-            log_line!("Blocklist could not be used at startup: {restored}");
-            if let Some(journal) = journal.as_ref() {
-                journal.event(EventKind::BlocklistRestored, restored.to_string());
-            }
+            journal.event(
+                EventKind::BlocklistRestored,
+                restored.to_string(),
+                format_args!("Blocklist could not be used at startup: {restored}"),
+            );
         }
-        report_load(load.outcome, &blocklist, journal.as_ref());
+        report_load(load.outcome, &blocklist, &journal);
     })
     .await;
 }
 
 /// Logs and journals how a blocklist load ended.
-fn report_load(
-    outcome: Result<usize, BlocklistError>,
-    blocklist: &Blocklist,
-    journal: Option<&Journal>,
-) {
+fn report_load(outcome: Result<usize, BlocklistError>, blocklist: &Blocklist, journal: &Journal) {
     match outcome {
         Ok(count) => {
-            log_line!(
-                "{}: {}",
-                install::BLOCKLIST_LOADED,
-                plural(count, "domain", "domains")
+            let domains = plural(count, "domain", "domains");
+            journal.event(
+                EventKind::BlocklistLoaded,
+                &*domains,
+                format_args!("{}: {domains}", install::BLOCKLIST_LOADED),
             );
-            if let Some(journal) = journal {
-                journal.event(
-                    EventKind::BlocklistLoaded,
-                    plural(count, "domain", "domains"),
-                );
-            }
         }
         // A failed load leaves any list loaded before in place, or at startup uses the files
         // that did read, so whether the network is unprotected depends on whether anything is
         // loaded now; the journal has to tell them apart or the weekly summary reports a gap
         // that did not happen.
         Err(error) => match blocklist.loaded_len() {
-            Some(loaded) => {
-                log_line!(
+            Some(loaded) => journal.event(
+                EventKind::BlocklistKept,
+                error.to_string(),
+                format_args!(
                     "Not every blocklist could be used: {error}. Still blocking with the lists \
                      already loaded ({}).",
                     plural(loaded, "domain", "domains")
-                );
-                if let Some(journal) = journal {
-                    journal.event(EventKind::BlocklistKept, error.to_string());
-                }
-            }
-            None => {
-                log_line!("Blocklist failed to load; allowing everything for now: {error}");
-                if let Some(journal) = journal {
-                    journal.event(EventKind::BlocklistFailed, error.to_string());
-                }
-            }
+                ),
+            ),
+            None => journal.event(
+                EventKind::BlocklistFailed,
+                error.to_string(),
+                format_args!("Blocklist failed to load; allowing everything for now: {error}"),
+            ),
         },
     }
 }
 
-async fn reload_allowlist(allowlist: &Allowlist, path: &Path, journal: Option<&Journal>) {
+async fn reload_allowlist(allowlist: &Allowlist, path: &Path, journal: &Journal) {
     let allowlist = allowlist.clone();
     let path = path.to_path_buf();
-    let journal = journal.cloned();
+    let journal = journal.clone();
 
     let _ = tokio::task::spawn_blocking(move || match allowlist.load_from_file(&path) {
         Ok(count) => log_line!(
@@ -470,14 +435,15 @@ async fn reload_allowlist(allowlist: &Allowlist, path: &Path, journal: Option<&J
         Err(error) => {
             // A failed read leaves the entries already loaded in place; at start-up there are
             // none yet.
-            log_line!(
-                "Warning: the allowlist could not be read, so the entries loaded before stay in \
-                 effect (none if the service just started) alongside the hardcoded Apple rules: \
-                 {error}"
+            journal.event(
+                EventKind::AllowlistFailed,
+                error.to_string(),
+                format_args!(
+                    "Warning: the allowlist could not be read, so the entries loaded before stay \
+                     in effect (none if the service just started) alongside the hardcoded Apple \
+                     rules: {error}"
+                ),
             );
-            if let Some(journal) = journal.as_ref() {
-                journal.event(EventKind::AllowlistFailed, error.to_string());
-            }
         }
     })
     .await;

@@ -52,7 +52,7 @@ pub struct Gatekeeper {
     blocklist: Blocklist,
     cache: Arc<Cache>,
     conductor: Arc<Conductor>,
-    journal: Option<Journal>,
+    journal: Journal,
     block_ttl: Duration,
     rebind_guard: RebindGuard,
     rate_limit: RateLimit,
@@ -84,7 +84,7 @@ impl Gatekeeper {
         blocklist: Blocklist,
         cache: Arc<Cache>,
         conductor: Arc<Conductor>,
-        journal: Option<Journal>,
+        journal: Journal,
         block_ttl: Duration,
         rebind_guard: RebindGuard,
     ) -> Self {
@@ -263,8 +263,15 @@ impl Gatekeeper {
     /// altogether instead lets any device send made-up names under `push.apple.com` without end.
     fn admit(&self, client: IpAddr, allowance: Allowance) -> bool {
         if let Admit::No { first } = self.served.admit(client) {
-            if first && let Some(journal) = self.journal.as_ref() {
-                journal.event(EventKind::OutsideClient, client.to_string());
+            if first {
+                self.journal.event(
+                    EventKind::OutsideClient,
+                    client.to_string(),
+                    format_args!(
+                        "Not answering {client}: it is outside the networks Phylode serves \
+                         (reported once)"
+                    ),
+                );
             }
             return false;
         }
@@ -273,13 +280,15 @@ impl Gatekeeper {
             Allowance::Ordinary => (&self.rate_limit, "queries"),
         };
         if let Admit::No { first } = limit.check(client, Instant::now()) {
-            if first && let Some(journal) = self.journal.as_ref() {
-                journal.event(
+            if first {
+                let detail = format!(
+                    "{client} made more than {} {kind} in one minute",
+                    crate::policy::ratelimit::MAX_PER_WINDOW
+                );
+                self.journal.event(
                     EventKind::RateLimited,
-                    format!(
-                        "{client} made more than {} {kind} in one minute",
-                        crate::policy::ratelimit::MAX_PER_WINDOW
-                    ),
+                    &*detail,
+                    format_args!("Not answering for the rest of the minute: {detail}"),
                 );
             }
             return false;
@@ -294,10 +303,7 @@ impl Gatekeeper {
         disposition: Disposition,
         reason: impl Into<Cow<'static, str>>,
     ) {
-        let Some(journal) = self.journal.as_ref() else {
-            return;
-        };
-        journal.record(Record {
+        self.journal.record(Record {
             at: SystemTime::now(),
             client,
             name: query.name().to_string(),
@@ -511,16 +517,16 @@ mod tests {
     use crate::dns::Name;
 
     fn parts(blocklist: Blocklist) -> (Gatekeeper, Arc<Cache>) {
-        parts_with(blocklist, None)
+        parts_with(blocklist, Journal::disabled())
     }
 
-    fn parts_with(blocklist: Blocklist, journal: Option<Journal>) -> (Gatekeeper, Arc<Cache>) {
+    fn parts_with(blocklist: Blocklist, journal: Journal) -> (Gatekeeper, Arc<Cache>) {
         parts_full(blocklist, journal, RebindGuard::new())
     }
 
     fn parts_full(
         blocklist: Blocklist,
-        journal: Option<Journal>,
+        journal: Journal,
         rebind_guard: RebindGuard,
     ) -> (Gatekeeper, Arc<Cache>) {
         let config =
@@ -633,7 +639,7 @@ mod tests {
         // rather than the list path.
         let blocklist = Blocklist::new();
         blocklist.load_from_str(&format!("ads.example.com\n{}\n", crate::health::PROBE_NAME));
-        let (gatekeeper, cache) = parts_with(blocklist, Some(journal));
+        let (gatekeeper, cache) = parts_with(blocklist, journal);
 
         let reply = gatekeeper
             .respond(&query(crate::health::PROBE_NAME), localhost())
@@ -647,7 +653,7 @@ mod tests {
             .await;
         assert_eq!(cache.len(), 0);
 
-        tokio::time::sleep(crate::journal::FLUSH_INTERVAL * 2).await;
+        assert!(gatekeeper.journal.flush_blocking(Duration::from_secs(5)));
         let mut written = String::new();
         for entry in std::fs::read_dir(&dir).unwrap().flatten() {
             written.push_str(&std::fs::read_to_string(entry.path()).unwrap_or_default());
@@ -681,7 +687,7 @@ mod tests {
         .unwrap();
         let ourselves: IpAddr = "192.168.0.192".parse().unwrap();
         let other_device: IpAddr = "192.168.0.20".parse().unwrap();
-        let (gatekeeper, _) = parts_with(Blocklist::new(), Some(journal));
+        let (gatekeeper, _) = parts_with(Blocklist::new(), journal);
         let gatekeeper = gatekeeper.serving_on(vec![ourselves]);
         let q = query(crate::health::PROBE_NAME);
 
@@ -691,7 +697,7 @@ mod tests {
         ));
         let _ = gatekeeper.respond(&q, other_device).await;
 
-        tokio::time::sleep(crate::journal::FLUSH_INTERVAL * 2).await;
+        assert!(gatekeeper.journal.flush_blocking(Duration::from_secs(5)));
         let mut written = String::new();
         for entry in std::fs::read_dir(&dir).unwrap().flatten() {
             written.push_str(&std::fs::read_to_string(entry.path()).unwrap_or_default());
@@ -715,7 +721,7 @@ mod tests {
     async fn internal_names_are_never_sent_upstream() {
         let (gatekeeper, _) = parts_full(
             Blocklist::new(),
-            None,
+            Journal::disabled(),
             RebindGuard::with_internal_domains(["corp"]),
         );
         // Saturate the upstream slots: anything actually forwarded gets a failure, while
@@ -939,7 +945,7 @@ mod tests {
         blocklist.load_from_str("ads.example.com\n");
         let attached = AttachedNetworks::fixed(&[]);
         let guard = RebindGuard::new().attached_to(attached.clone());
-        let (gatekeeper, cache) = parts_full(blocklist, None, guard);
+        let (gatekeeper, cache) = parts_full(blocklist, Journal::disabled(), guard);
         let device: IpAddr = "192.168.0.20".parse().unwrap();
         for (name, address) in [
             ("evil.example.com", "2001:db8:b::42"),
@@ -992,7 +998,7 @@ mod tests {
             crate::config::JournalDetail::All,
         )
         .unwrap();
-        let (gatekeeper, cache) = parts_with(Blocklist::new(), Some(journal));
+        let (gatekeeper, cache) = parts_with(Blocklist::new(), journal);
         gatekeeper.allowlist.load_from_str("shop.example.com\n");
         let address: IpAddr = "93.184.216.34".parse().unwrap();
         for name in ["shop.example.com", "captive.apple.com"] {
@@ -1006,7 +1012,7 @@ mod tests {
             ));
         }
 
-        tokio::time::sleep(crate::journal::FLUSH_INTERVAL * 2).await;
+        assert!(gatekeeper.journal.flush_blocking(Duration::from_secs(5)));
         let mut written = String::new();
         for entry in std::fs::read_dir(&dir).unwrap().flatten() {
             written.push_str(&std::fs::read_to_string(entry.path()).unwrap_or_default());
@@ -1113,7 +1119,7 @@ mod tests {
             Blocklist::new(),
             Arc::clone(&cache),
             Arc::new(Conductor::new(config.upstreams()).unwrap()),
-            None,
+            Journal::disabled(),
             Duration::from_secs(2),
             RebindGuard::new(),
         );
@@ -1277,7 +1283,7 @@ mod tests {
     fn a_configured_internal_domain_may_point_inward() {
         let (gatekeeper, cache) = parts_full(
             Blocklist::new(),
-            None,
+            Journal::disabled(),
             RebindGuard::with_internal_domains(["home.arpa"]),
         );
         let (q, answer) = upstream_answer("nas.home.arpa", &[ip("192.168.0.9")]);

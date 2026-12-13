@@ -6,15 +6,16 @@
 //! whole network simply has no internet — **this is the only thing that catches that
 //! failure**.
 //!
-//! What breaks if you change it: the event must be written to the journal, and given time to
-//! land, before the process exits. Without that step the weekly summary never shows the
-//! restart, and all anyone sees is "the network was odd for a while" with no explanation.
+//! What breaks if you change it: the event must be written to the journal, and reach disk,
+//! before the process exits ([`Journal::exit`]). Without that step the weekly summary never
+//! shows the restart, and all anyone sees is "the network was odd for a while" with no
+//! explanation.
 
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use crate::dns::self_probe;
-use crate::journal::{self, EventKind, Journal};
+use crate::journal::{EventKind, Journal};
 
 /// The domain used for probe queries.
 ///
@@ -52,21 +53,7 @@ const RESTART_AFTER_FAILURES: u32 = 2;
 /// non-zero value makes it visible in launchd's log that this was not a clean exit.
 const EXIT_UNRESPONSIVE: i32 = 70;
 
-/// How long to wait for the journal to land before exiting.
-///
-/// What breaks if you change it: `process::exit` runs no destructors and does not close the
-/// channel, so the writer thread only has its own interval to flush the buffer — **a value
-/// shorter than that interval is the same as not waiting at all**, and the symptom is a
-/// restart that never appears in the weekly summary.
-const FLUSH_WAIT: Duration = journal::FLUSH_INTERVAL.saturating_mul(2);
-
-// These two turn "broke it" into "does not compile", rather than something found in
-// production.
-const _: () = assert!(
-    FLUSH_WAIT.as_secs() > journal::FLUSH_INTERVAL.as_secs(),
-    "the flush wait must exceed the writer thread's interval, or this restart will not appear \
-     in the weekly summary"
-);
+// This turns "broke it" into "does not compile", rather than something found in production.
 const _: () = assert!(
     RESTART_AFTER_FAILURES >= 2,
     "a threshold of 1 would restart the service on a single dropped packet"
@@ -86,13 +73,13 @@ pub fn is_probe(name: &str, client: IpAddr, own: &[IpAddr]) -> bool {
 
 /// Starts the background self health check. `target` is the gatekeeper's own listening
 /// address.
-pub fn spawn(target: SocketAddr, journal: Option<Journal>) {
+pub fn spawn(target: SocketAddr, journal: Journal) {
     tokio::spawn(async move { run(target, journal).await });
 }
 
-async fn run(target: SocketAddr, journal: Option<Journal>) {
+async fn run(target: SocketAddr, journal: Journal) {
     let reason = watch(target, PROBE_INTERVAL, PROBE_TIMEOUT).await;
-    restart(journal.as_ref(), &reason);
+    restart(&journal, &reason);
 }
 
 /// Probes until consecutive failures reach the threshold; returns the last failure's reason.
@@ -139,30 +126,22 @@ async fn watch(target: SocketAddr, interval: Duration, timeout: Duration) -> Str
 }
 
 /// Records the reason, waits for the journal to land, then exits so launchd restarts us.
-fn restart(journal: Option<&Journal>, reason: &str) -> ! {
+fn restart(journal: &Journal, reason: &str) -> ! {
     record_unresponsive(journal, reason);
-
-    // A deliberately blocking wait. We only get here because the service has stopped
-    // answering, so async timers are not necessarily trustworthy any more; and the next line
-    // exits the process, so blocking anyone is irrelevant.
-    std::thread::sleep(FLUSH_WAIT);
-    std::process::exit(EXIT_UNRESPONSIVE);
+    journal.exit(EXIT_UNRESPONSIVE);
 }
 
-/// Writes "stopped answering" to the event journal and prints it to stderr so launchd's log
-/// has it too.
+/// Writes "stopped answering" to the event journal and to stderr, so launchd's log has it
+/// too.
 ///
 /// Separate from [`restart`] for testability — exiting the process cannot be tested, this
 /// can.
-fn record_unresponsive(journal: Option<&Journal>, reason: &str) {
+fn record_unresponsive(journal: &Journal, reason: &str) {
     let detail = format!(
         "no response to {RESTART_AFTER_FAILURES} consecutive probes ({reason}); exiting so the \
          system restarts the service"
     );
-    log_line!("{detail}");
-    if let Some(journal) = journal {
-        journal.event(EventKind::Unresponsive, detail);
-    }
+    journal.event(EventKind::Unresponsive, &*detail, format_args!("{detail}"));
 }
 
 #[cfg(test)]
@@ -211,9 +190,8 @@ mod tests {
         assert!(!is_probe("example.com", our_lan_address, &own));
     }
 
-    // "The consecutive-failure threshold is at least 2" and "the flush wait exceeds the
-    // writer's interval" are both enforced at compile time by the `const _` blocks at the top
-    // of this file, so they are not re-tested here.
+    // "The consecutive-failure threshold is at least 2" is enforced at compile time by the
+    // `const _` block at the top of this file, so it is not re-tested here.
 
     #[tokio::test]
     async fn the_reason_for_a_restart_is_written_to_the_event_journal() {
@@ -232,8 +210,8 @@ mod tests {
         )
         .unwrap();
 
-        record_unresponsive(Some(&journal), "no response within 2s of sending the probe");
-        tokio::time::sleep(FLUSH_WAIT).await;
+        record_unresponsive(&journal, "no response within 2s of sending the probe");
+        assert!(journal.flush_blocking(Duration::from_secs(5)));
 
         let written = std::fs::read_dir(&dir)
             .unwrap()
@@ -305,6 +283,6 @@ mod tests {
     fn it_does_not_panic_without_a_journal() {
         // On a run where the journal could not be opened (the service prints a warning), the
         // restart path must still complete.
-        record_unresponsive(None, "test");
+        record_unresponsive(&Journal::disabled(), "test");
     }
 }

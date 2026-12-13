@@ -35,8 +35,8 @@ pub(crate) const FILE_MODE: u32 = 0o640;
 
 /// The longest the buffer is held before being written out, regardless of whether new records
 /// arrive. What breaks if you change it: this is the bound on "how many seconds of journal a
-/// crash can lose", and the time anyone must wait before exiting the process (see
-/// [`super::Journal`]).
+/// crash can lose". Exiting on purpose does not wait for it: [`super::Journal::exit`] asks
+/// the writer to flush at once.
 pub const FLUSH_INTERVAL: Duration = Duration::from_secs(2);
 
 /// How many records may accumulate before a write is forced, so the buffer cannot grow without
