@@ -195,6 +195,18 @@ an installed copy takes about a minute longer than a first install. A version th
 installed for another reason is tried again the next day. `phylode status` shows which
 version is installed, where it came from and how the last upgrade went.
 
+An update never rewrites `/usr/local/etc/phylode.conf`, so a new default reaches only new
+installs. Copies first installed with 1.2.0 or earlier use Quad9's `9.9.9.9` as the backup
+upstream server, a service that blocks malicious domains itself: a domain it blocks comes
+back as "no such name", and Phylode can't tell you which list blocked it. To use Quad9's
+service that blocks nothing, as new installs do, change that line in the file to
+
+```
+upstream = "https 9.9.9.10 dns10.quad9.net"
+```
+
+and run `sudo phylode install`.
+
 ## If something goes wrong
 
 Run `phylode feedback`. It shows versions, states, counts and recent events, with
