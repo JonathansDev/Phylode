@@ -95,7 +95,7 @@ against the broken order it guards, which must fail; never run TLC on the owner'
 | Model | Promise | Covers | Matches the code of |
 |---|---|---|---|
 | `verification/DnsSwitch.tla` | once `off` finishes, every network service has the DNS it had before `on`, whatever is interrupted | `on`, `switch_service`, `off`, `read_saved_dns`, `write_saved_dns` in `src/install/switch.rs` | `Fix: Keep hand-set DNS servers when phylode on is interrupted` |
-| `verification/UpstreamSwitch.tla` | a query is answered while one upstream keeps working; a repaired upstream comes back to the front; an outage of every upstream and its end are written to the journal | `resolve_once`, `order`, `reprobe_demoted`, `all_demoted`, `spawn_reprobe` in `src/upstream/mod.rs`; its `on_change` in `src/bin/phylode/service.rs` | `Chore: Check upstream switching and recovery with a model checker` |
+| `verification/UpstreamSwitch.tla` | a query is answered while one upstream keeps working; a repaired upstream comes back to the front; an outage of every upstream and its end are written to the journal | `resolve_once`, `order`, `reprobe_demoted`, `all_demoted`, `spawn_reprobe` in `src/upstream/mod.rs`; its `on_change` in `src/bin/phylode/service.rs` | `Fix: Stop within five seconds even when the journal is stuck` |
 
 `UpstreamSwitch.cfg` checks what must never happen and `UpstreamSwitchLiveness.cfg` what must
 happen in the end, both with two queries racing the background probe; the second takes a few
