@@ -66,6 +66,7 @@ pub mod health;
 pub mod install;
 pub mod journal;
 pub mod policy;
+mod replace;
 pub mod report;
 pub mod upgrade;
 pub mod upstream;

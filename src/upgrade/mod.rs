@@ -16,7 +16,7 @@
 use std::fmt;
 use std::fs;
 use std::io::{self, Read as _};
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -24,6 +24,7 @@ use std::process::{Command, Stdio};
 use thiserror::Error;
 
 use crate::build::CHECKSUM_URL_PREFIX;
+use crate::replace::{Owner, replace_file};
 
 pub mod state;
 
@@ -275,20 +276,8 @@ fn copy_program(from: &Path, to: &Path) -> Result<(), CopyError> {
     if bytes.len() as u64 > MAX_PROGRAM_BYTES {
         return Err(CopyError::NotAFile);
     }
-    let staged = to.with_extension("phylode-new");
-    let write = || -> io::Result<()> {
-        let _ = fs::remove_file(&staged);
-        let mut out = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o700)
-            .open(&staged)?;
-        io::Write::write_all(&mut out, &bytes)?;
-        out.sync_all()?;
-        fs::set_permissions(&staged, fs::Permissions::from_mode(0o755))?;
-        fs::rename(&staged, to)
-    };
-    write().map_err(|error| CopyError::Io(to.to_path_buf(), error))
+    replace_file(to, bytes.as_slice(), 0o755, Owner::Writer)
+        .map_err(|error| CopyError::Io(to.to_path_buf(), error))
 }
 
 /// Where `version`'s program checksum is published: under the release's tag, in the file
