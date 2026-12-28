@@ -6,8 +6,8 @@ Please do not open a public issue. Report it privately through GitHub instead:
 **Security** tab → **Report a vulnerability**
 (<https://github.com/JonathansDev/Phylode/security/advisories/new>).
 
-Include what you ran, what you expected, what happened, and the commit you tested. A
-crashing input from the fuzzers is ideal.
+Include what you ran, what you expected, what happened, and the version
+(`phylode --version`) or commit you tested. A crashing input from the fuzzers is ideal.
 
 This is a small project maintained in spare time. Expect an acknowledgement within a week;
 fixes land on `main`, and the advisory is published once a fix is available.

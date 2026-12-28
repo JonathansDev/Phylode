@@ -19,12 +19,12 @@ the combination HaGeZi recommends:
 - **Threat Intelligence Feeds (Medium)** blocks domains known for malware, phishing,
   scams and cryptojacking, drawn from security feeds.
 
-Together they cover about one million domains once duplicates are removed. Your Mac
-downloads both every day at 04:17 and switches to a new copy only after checking that it's
-complete, keeping the previous one. A new copy with under half the entries of the one in
-use is set aside instead, in case the source was emptied or tampered with; the weekly
-summary notes it and `phylode status` explains how to use it. The lists aren't part of
-this repository; HaGeZi publishes them under GPL-3.0.
+Together they cover about 470,000 domains once duplicates are removed (December 2026).
+Your Mac downloads both every day at 04:17 and switches to a new copy only after
+checking that it's complete, keeping the previous one. A new copy with under half the
+entries of the one in use is set aside instead, in case the source was emptied or
+tampered with; the weekly summary notes it and `phylode status` explains how to use it.
+The lists aren't part of this repository; HaGeZi publishes them under GPL-3.0.
 
 To block less or more, change `protection` in `/usr/local/etc/phylode.conf`, then run
 `sudo phylode install` again:
@@ -243,7 +243,7 @@ browsing history of everyone on your network, and your settings.
   a local network. If a name of your own points at a device at home, such as a
   remote-access name for a NAS, the weekly summary lists it; add an `internal_domain`
   line for it to `/usr/local/etc/phylode.conf`. On an IPv6-only network that reaches IPv4
-  through NAT64, Phylode recognises the standard prefix `64:ff9b::/96` by itself; if your
+  through NAT64, Phylode recognizes the standard prefix `64:ff9b::/96` by itself; if your
   network uses another, add it as a `nat64_prefix` line, such as
   `nat64_prefix = 64:ff9b:1::/48`, and run `sudo phylode install` again.
 - **It looks after itself.** Every 10 seconds, Phylode checks that it's still answering
@@ -256,12 +256,13 @@ browsing history of everyone on your network, and your settings.
 ## Project status
 
 The current version is 1.0; `main` is tested on every change and may be ahead of it.
-It's about 13,000 lines of Rust with 12 direct dependencies (181 packages in `Cargo.lock`)
-and 341 tests. Four entry points — packets from devices, packets from upstream servers,
-the blocklist parser and the configuration parser — are fuzzed by a GitHub Actions
-workflow. With the strictest lists loaded (about 760,000 domains), Phylode peaked at
-132 MB of memory while reloading them and answering 5003 devices at once; the answer
-cache, nearly empty in that run, can add up to 64 MB more.
+It's about 11,000 lines of Rust, not counting tests, with 12 direct dependencies (181
+packages in `Cargo.lock`) and 341 tests. Four entry points — packets from devices,
+packets from upstream servers, the blocklist parser and the configuration parser — are
+fuzzed by a GitHub Actions workflow. With the strictest lists loaded, about 760,000
+domains at the time, Phylode peaked at 132 MB of memory while reloading them and
+answering 5003 devices at once; the answer cache, nearly empty in that run, can add up
+to 64 MB more.
 
 Not planned for now: routing all traffic through the Mac, protection away from your
 network, a graphical interface, and telemetry of any kind.

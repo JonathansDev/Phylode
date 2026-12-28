@@ -1,7 +1,7 @@
 # Writing for Phylode
 
 How Phylode's words should read. It covers the
-READMEs, the guides, command output, error messages, the weekly summary and the issue
+README, the guides, command output, error messages, the weekly summary and the issue
 forms. Code comments and commit messages follow `CLAUDE.md` instead.
 
 The model is Apple's own writing: the Human Interface Guidelines chapter
@@ -18,7 +18,7 @@ alarm.
 - **Say what it does for the person, then how.** "Ads stop loading on every device on the
   network" before "it answers DNS queries".
 - **Be specific.** Numbers, names and times beat adjectives: "updated every day at 04:17",
-  not "updated regularly"; "about 1.06 million domains", not "a huge list".
+  not "updated regularly"; "about 470,000 domains", not "a huge list".
 - **Say how to fix it, not what went wrong.** "Run `sudo phylode install` again" is the
   heart of an error message; the cause comes second.
 - **Talk to the reader as "you".** Avoid "we": it is never clear who that is. Avoid "I".
