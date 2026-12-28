@@ -92,23 +92,28 @@ impl Gatekeeper {
     fn pass_through_locks(&self, query: &Query) {
         let Self {
             parts,
-            rate_limit: _,
-            apple_rate_limit: _,
+            rate_limit,
+            apple_rate_limit,
         } = self;
         let Parts {
             allowlist,
             blocklist,
             cache,
-            conductor: _,
+            conductor,
             journal: _,
             block_ttl: _,
             rebind_guard: _,
-            served: _,
+            served,
             own_addresses: _,
         } = parts;
         let _ = allowlist.allows(query.name().as_str());
         let _ = blocklist.lookup(query.name().as_str());
         let _ = cache.get(query);
+        served.pass_through_lock();
+        rate_limit.pass_through_lock();
+        apple_rate_limit.pass_through_lock();
+        // Only the lock: the probe must be answered while the internet is down.
+        conductor.pass_through_lock();
     }
 
     async fn forward(&self, query: &Query, write: CacheWrite) -> (Response, Disposition) {
@@ -1463,6 +1468,56 @@ mod tests {
                 Ok(Response::Settled(Settled::NameNotFound { .. }))
             ),
             "it must answer again once the lock is released"
+        );
+    }
+
+    /// Should change: with a lock every device's query waits on seized — either rate limit, the
+    /// outside sources already noted, the queries in flight — the health check probe goes
+    /// unanswered too, so the service restarts.
+    /// Should not change: once the lock is released the probe is answered (the control).
+    #[test]
+    fn a_seized_lock_that_stops_devices_stops_the_health_probe() {
+        let (gatekeeper, _) = parts(Blocklist::new());
+        let gatekeeper = Arc::new(gatekeeper);
+        let ask = || {
+            let (sender, answered) = std::sync::mpsc::channel();
+            let asker = Arc::clone(&gatekeeper);
+            std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let probe = query(health::PROBE_NAME);
+                let _ = sender.send(runtime.block_on(asker.respond(&probe, localhost())));
+            });
+            answered
+        };
+        macro_rules! seized {
+            ($name:literal, $held:expr) => {
+                let held = $held;
+                let answered = ask();
+                assert!(
+                    answered.recv_timeout(Duration::from_millis(200)).is_err(),
+                    "answered while {} was seized",
+                    $name
+                );
+                drop(held);
+                assert!(
+                    answered.recv_timeout(Duration::from_secs(2)).is_ok(),
+                    "not answered after {} was released",
+                    $name
+                );
+            };
+        }
+        seized!("the rate limit", gatekeeper.rate_limit.hold_lock());
+        seized!(
+            "Apple's rate limit",
+            gatekeeper.apple_rate_limit.hold_lock()
+        );
+        seized!("the outside sources", gatekeeper.parts.served.hold_lock());
+        seized!(
+            "the queries in flight",
+            gatekeeper.parts.conductor.hold_lock()
         );
     }
 }
