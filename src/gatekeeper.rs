@@ -10,8 +10,8 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::cache::{Cache, Cached, Hit};
-use crate::dns::{Answer, Proof, Query, RecordType, Responder, Response, Signature};
+use crate::cache::{Cache, Hit};
+use crate::dns::{Answer, Proof, Query, RecordType, Responder, Response, Settled, Signature};
 use crate::health;
 use crate::journal::{Disposition, EventKind, Journal, Record, USER_ALLOWED};
 use crate::policy::{
@@ -141,19 +141,20 @@ impl Gatekeeper {
     fn serve_cached(
         &self,
         query: &Query,
-        cached: Cached,
+        cached: Settled,
         write: CacheWrite,
     ) -> (Response, Disposition) {
-        if let Cached::Records(records) = &cached
-            && self.points_inward(query, records)
-        {
+        if self.points_inward(query, &cached) {
             return self.discarded_inward();
         }
-        (response_of(cached), disposition_for(write))
+        (Response::Settled(cached), disposition_for(write))
     }
 
-    /// Whether the rebinding defence rejects these records for this name.
-    fn points_inward(&self, query: &Query, records: &crate::dns::Records) -> bool {
+    /// Whether the rebinding defence rejects this answer for this name.
+    fn points_inward(&self, query: &Query, answer: &Settled) -> bool {
+        let Settled::Records(records) = answer else {
+            return false;
+        };
         self.rebind_guard
             .inspect(query.name().as_str(), &records.addresses())
             == Rebinding::Blocked
@@ -164,10 +165,10 @@ impl Gatekeeper {
     /// handing over that answer. The SOA is required; without it devices retry endlessly.
     fn discarded_inward(&self) -> (Response, Disposition) {
         (
-            Response::NoRecords {
+            Response::Settled(Settled::NoRecordsOfType {
                 ttl: self.block_ttl,
                 proof: Proof::default(),
-            },
+            }),
             Disposition::Rebind,
         )
     }
@@ -176,7 +177,7 @@ impl Gatekeeper {
     /// whether it is cached and which category the journal records.
     ///
     /// Negative answers (name does not exist, no records of that type) are cached too;
-    /// SERVFAIL is not ([`Cached`] has no variant for it).
+    /// SERVFAIL is not ([`Settled`] has no variant for it).
     ///
     /// An answer whose signature failed upstream is refused with SERVFAIL, as Cloudflare's
     /// 1.1.1.1 refuses it (Extended DNS Error 6, "DNSSEC Bogus") — unless the user allowed the
@@ -197,47 +198,21 @@ impl Gatekeeper {
         if signature == Signature::Bogus && !self.allowlist.allows(query.name().as_str()) {
             return (Response::Failure, Disposition::DnssecBogus);
         }
-        let disposition = disposition_for(write);
-        let cacheable = write == CacheWrite::Allowed && signature == Signature::NotFlagged;
-        match answer {
-            Answer::Records(records) => {
-                // Rebinding defence: an upstream answer pointing into the local network is
-                // discarded whole. **Never cached**, for the same reason as a fail-open
-                // allow — cached, the domain would keep getting the discarded result for the
-                // cache lifetime even after the exception is configured.
-                if self.points_inward(query, &records) {
-                    return self.discarded_inward();
-                }
-                if cacheable {
-                    self.cache
-                        .insert(query.clone(), Cached::Records(records.clone()));
-                }
-                (Response::Answer(records), disposition)
-            }
-            Answer::NameNotFound { ttl, proof } => {
-                if cacheable {
-                    let cached = Cached::NameNotFound {
-                        ttl,
-                        proof: proof.clone(),
-                    };
-                    self.cache.insert(query.clone(), cached);
-                }
-                (Response::NotFound { ttl, proof }, disposition)
-            }
-            Answer::NoRecordsOfType { ttl, proof } => {
-                if cacheable {
-                    let cached = Cached::NoRecordsOfType {
-                        ttl,
-                        proof: proof.clone(),
-                    };
-                    self.cache.insert(query.clone(), cached);
-                }
-                (Response::NoRecords { ttl, proof }, disposition)
-            }
-            // The upstream answered, and answered with a failure. **This is not the upstream
-            // being down**; report the failure honestly and let the journal name who failed.
-            Answer::ServerFailure => (Response::Failure, Disposition::ServFail),
+        // The upstream answered, and answered with a failure. **This is not the upstream being
+        // down**; report the failure honestly and let the journal name who failed.
+        let Answer::Settled(answer) = answer else {
+            return (Response::Failure, Disposition::ServFail);
+        };
+        // **Never cached**, for the same reason as a fail-open allow: cached, the domain would
+        // keep getting the discarded result for the cache lifetime even after the exception is
+        // configured.
+        if self.points_inward(query, &answer) {
+            return self.discarded_inward();
         }
+        if write == CacheWrite::Allowed && signature == Signature::NotFlagged {
+            self.cache.insert(query.clone(), answer.clone());
+        }
+        (Response::Settled(answer), disposition_for(write))
     }
 
     /// The first alias target in an answer that is on the blocklist and has not been allowed
@@ -341,16 +316,6 @@ fn reason_for(disposition: Disposition, from_caller: Cow<'static, str>) -> Cow<'
     Cow::Borrowed(own)
 }
 
-/// How a cached answer is shaped on the way back to the device — identical to one arriving
-/// straight from upstream.
-fn response_of(cached: Cached) -> Response {
-    match cached {
-        Cached::Records(records) => Response::Answer(records),
-        Cached::NameNotFound { ttl, proof } => Response::NotFound { ttl, proof },
-        Cached::NoRecordsOfType { ttl, proof } => Response::NoRecords { ttl, proof },
-    }
-}
-
 /// Which category an answer handed to the device is journalled as. A fail-open allow must
 /// stay fail-open: item 6 of the weekly summary ("was there a window with no protection?")
 /// depends on it, and if it gets overwritten that window disappears silently.
@@ -394,10 +359,10 @@ impl Responder for Gatekeeper {
             let _ = self.allowlist.allows(query.name().as_str());
             let _ = self.blocklist.lookup(query.name().as_str());
             let _ = self.cache.get(query);
-            return Response::NotFound {
+            return Response::Settled(Settled::NameNotFound {
                 ttl: self.block_ttl,
                 proof: Proof::default(),
-            };
+            });
         }
 
         let allowance = if Allowlist::hard_allows(query.name().as_str()) {
@@ -429,10 +394,10 @@ impl Responder for Gatekeeper {
                 Disposition::Local,
                 "internal network name; not sent outside",
             );
-            return Response::NotFound {
+            return Response::Settled(Settled::NameNotFound {
                 ttl: self.block_ttl,
                 proof: Proof::default(),
-            };
+            });
         }
 
         // The allowlist wins over the blocklist, and over the blocklist's loading state.
@@ -471,7 +436,7 @@ impl Responder for Gatekeeper {
         // CNAME cloaking: the name itself is not on a list, but its alias points at a domain
         // that is. Answers coming back out of the cache pass through here too, so they are
         // re-judged after a list update.
-        if let Response::Answer(records) = &response
+        if let Response::Settled(Settled::Records(records)) = &response
             && let Some(target) = self.cloaked_target(records)
         {
             self.log(
@@ -645,7 +610,7 @@ mod tests {
             .respond(&query(crate::health::PROBE_NAME), localhost())
             .await;
         assert!(
-            matches!(reply, Response::NotFound { .. }),
+            matches!(reply, Response::Settled(Settled::NameNotFound { .. })),
             "the probe must be answered here, never falling through to the lists or upstream"
         );
         let _ = gatekeeper
@@ -693,7 +658,7 @@ mod tests {
 
         assert!(matches!(
             gatekeeper.respond(&q, ourselves).await,
-            Response::NotFound { .. }
+            Response::Settled(Settled::NameNotFound { .. })
         ));
         let _ = gatekeeper.respond(&q, other_device).await;
 
@@ -737,7 +702,7 @@ mod tests {
             assert!(
                 matches!(
                     gatekeeper.respond(&query(name), device).await,
-                    Response::NotFound { .. }
+                    Response::Settled(Settled::NameNotFound { .. })
                 ),
                 "{name} should be answered locally"
             );
@@ -758,7 +723,7 @@ mod tests {
                     gatekeeper
                         .respond(&Query::new(Name::parse("nas"), record_type), device)
                         .await,
-                    Response::NotFound { .. }
+                    Response::Settled(Settled::NameNotFound { .. })
                 ),
                 "nas {record_type:?} should be answered locally"
             );
@@ -786,7 +751,7 @@ mod tests {
         let cloaked = query("metrics.example.com");
         cache.insert(
             cloaked.clone(),
-            Cached::Records(crate::dns::Records::with_cname(
+            Settled::Records(crate::dns::Records::with_cname(
                 cloaked.name(),
                 ttl,
                 "tracker.evil.net",
@@ -796,7 +761,7 @@ mod tests {
         let clean = query("www.example.com");
         cache.insert(
             clean.clone(),
-            Cached::Records(crate::dns::Records::with_cname(
+            Settled::Records(crate::dns::Records::with_cname(
                 clean.name(),
                 ttl,
                 "cdn.example.org",
@@ -810,14 +775,14 @@ mod tests {
         ));
         assert!(matches!(
             gatekeeper.respond(&clean, device).await,
-            Response::Answer(_)
+            Response::Settled(Settled::Records(_))
         ));
 
         gatekeeper.allowlist.load_from_str("tracker.evil.net\n");
         assert!(
             matches!(
                 gatekeeper.respond(&cloaked, device).await,
-                Response::Answer(_)
+                Response::Settled(Settled::Records(_))
             ),
             "once the user allows the alias target, it must stop being a reason to block"
         );
@@ -890,7 +855,7 @@ mod tests {
             let asked = Query::new(crate::dns::Name::parse(name), RecordType::Https);
             cache.insert(
                 asked.clone(),
-                Cached::Records(crate::dns::Records::with_service_binding(
+                Settled::Records(crate::dns::Records::with_service_binding(
                     asked.name(),
                     target,
                     kind,
@@ -916,7 +881,7 @@ mod tests {
         let cloaked = query("metrics.example.com");
         cache.insert(
             cloaked.clone(),
-            Cached::Records(crate::dns::Records::with_cname(
+            Settled::Records(crate::dns::Records::with_cname(
                 cloaked.name(),
                 Duration::from_secs(300),
                 "xn--bcher-kva.example",
@@ -957,7 +922,7 @@ mod tests {
                 Duration::from_secs(300),
                 &[ip(address)],
             );
-            cache.insert(q, Cached::Records(records));
+            cache.insert(q, Settled::Records(records));
         }
 
         attached.replace_for_test(&["2001:db8:b::/64"]);
@@ -965,12 +930,12 @@ mod tests {
         let evil = Query::new(Name::parse("evil.example.com"), RecordType::Aaaa);
         assert!(matches!(
             gatekeeper.respond(&evil, device).await,
-            Response::NoRecords { .. }
+            Response::Settled(Settled::NoRecordsOfType { .. })
         ));
         let fine = Query::new(Name::parse("fine.example.com"), RecordType::Aaaa);
         assert!(matches!(
             gatekeeper.respond(&fine, device).await,
-            Response::Answer(_)
+            Response::Settled(Settled::Records(_))
         ));
     }
 
@@ -1005,10 +970,10 @@ mod tests {
             let q = query(name);
             let records =
                 crate::dns::Records::from_addresses(q.name(), Duration::from_secs(300), &[address]);
-            cache.insert(q.clone(), Cached::Records(records));
+            cache.insert(q.clone(), Settled::Records(records));
             assert!(matches!(
                 gatekeeper.respond(&q, localhost()).await,
-                Response::Answer(_)
+                Response::Settled(Settled::Records(_))
             ));
         }
 
@@ -1100,7 +1065,7 @@ mod tests {
         let q = query(name);
         let records =
             crate::dns::Records::from_addresses(q.name(), Duration::from_secs(300), addresses);
-        (q, Answer::Records(records))
+        (q, Answer::Settled(Settled::Records(records)))
     }
 
     /// Should change: an answer whose signature failed upstream is refused with SERVFAIL, as
@@ -1134,14 +1099,14 @@ mod tests {
         let (q, answer) = upstream_answer("allowed.example.com", &[ip("203.0.113.9")]);
         let (response, disposition) =
             gatekeeper.deliver(&q, answer, CacheWrite::Allowed, Signature::Bogus);
-        assert!(matches!(response, Response::Answer(_)));
+        assert!(matches!(response, Response::Settled(Settled::Records(_))));
         assert_eq!(disposition, Disposition::Allowed);
         assert_eq!(cache.len(), 0);
 
         let (q, answer) = upstream_answer("clean.example.com", &[ip("203.0.113.9")]);
         let (response, _) =
             gatekeeper.deliver(&q, answer, CacheWrite::Allowed, Signature::NotFlagged);
-        assert!(matches!(response, Response::Answer(_)));
+        assert!(matches!(response, Response::Settled(Settled::Records(_))));
         assert_eq!(cache.len(), 1);
     }
 
@@ -1155,7 +1120,7 @@ mod tests {
             gatekeeper.deliver(&q, answer, CacheWrite::Allowed, Signature::NotFlagged);
 
         assert!(
-            matches!(response, Response::NoRecords { ttl, .. } if ttl == Duration::from_secs(2)),
+            matches!(response, Response::Settled(Settled::NoRecordsOfType { ttl, .. }) if ttl == Duration::from_secs(2)),
             "should be NOERROR with an SOA and a short TTL; got {response:?}"
         );
         assert_eq!(disposition, Disposition::Rebind);
@@ -1185,7 +1150,7 @@ mod tests {
         let (response, disposition) =
             gatekeeper.deliver(&q, answer, CacheWrite::Allowed, Signature::NotFlagged);
 
-        assert!(matches!(response, Response::Answer(_)));
+        assert!(matches!(response, Response::Settled(Settled::Records(_))));
         assert_eq!(disposition, Disposition::Allowed);
         assert_eq!(cache.len(), 1);
     }
@@ -1203,20 +1168,22 @@ mod tests {
 
         let (response, _) = gatekeeper.deliver(
             &typo,
-            Answer::NameNotFound {
+            Answer::Settled(Settled::NameNotFound {
                 ttl,
                 proof: Proof::default(),
-            },
+            }),
             CacheWrite::Allowed,
             Signature::NotFlagged,
         );
-        assert!(matches!(response, Response::NotFound { ttl: t, .. } if t == ttl));
+        assert!(
+            matches!(response, Response::Settled(Settled::NameNotFound { ttl: t, .. }) if t == ttl)
+        );
         gatekeeper.deliver(
             &ipv4_only,
-            Answer::NoRecordsOfType {
+            Answer::Settled(Settled::NoRecordsOfType {
                 ttl,
                 proof: Proof::default(),
-            },
+            }),
             CacheWrite::Allowed,
             Signature::NotFlagged,
         );
@@ -1228,11 +1195,11 @@ mod tests {
         let device: IpAddr = "192.168.0.20".parse().unwrap();
         assert!(matches!(
             gatekeeper.respond(&typo, device).await,
-            Response::NotFound { .. }
+            Response::Settled(Settled::NameNotFound { .. })
         ));
         assert!(matches!(
             gatekeeper.respond(&ipv4_only, device).await,
-            Response::NoRecords { .. }
+            Response::Settled(Settled::NoRecordsOfType { .. })
         ));
         assert!(
             matches!(
@@ -1254,19 +1221,19 @@ mod tests {
 
         gatekeeper.deliver(
             &q,
-            Answer::NameNotFound {
+            Answer::Settled(Settled::NameNotFound {
                 ttl,
                 proof: Proof::default(),
-            },
+            }),
             CacheWrite::Forbidden,
             Signature::NotFlagged,
         );
         gatekeeper.deliver(
             &q,
-            Answer::NameNotFound {
+            Answer::Settled(Settled::NameNotFound {
                 ttl,
                 proof: Proof::default(),
-            },
+            }),
             CacheWrite::Allowed,
             Signature::Bogus,
         );
@@ -1291,7 +1258,7 @@ mod tests {
         let (response, disposition) =
             gatekeeper.deliver(&q, answer, CacheWrite::Allowed, Signature::NotFlagged);
 
-        assert!(matches!(response, Response::Answer(_)));
+        assert!(matches!(response, Response::Settled(Settled::Records(_))));
         assert_eq!(disposition, Disposition::Allowed);
         assert_eq!(cache.len(), 1);
     }
@@ -1478,7 +1445,7 @@ mod tests {
         assert!(
             matches!(
                 answered.recv_timeout(Duration::from_secs(2)),
-                Ok(Response::NotFound { .. })
+                Ok(Response::Settled(Settled::NameNotFound { .. }))
             ),
             "it must answer again once the lock is released"
         );

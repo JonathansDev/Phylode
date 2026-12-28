@@ -15,22 +15,14 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use crate::dns::{Proof, Query, Records};
+use crate::dns::{MAX_ANSWER_TTL, MAX_NEGATIVE_TTL, Query, Settled};
 
 /// The longest a single answer may count as fresh, no matter how large the upstream TTL.
-/// The value is the same order of magnitude as hickory's `MAX_TTL`, which keeps one absurd
-/// TTL from pinning an answer for months.
-const FRESH_CEILING: Duration = Duration::from_secs(24 * 60 * 60);
+const FRESH_CEILING: Duration = Duration::from_secs(MAX_ANSWER_TTL as u64);
 
 /// The minimum an answer is remembered for even when the upstream TTL is 0, so repeated
 /// queries within the same second do not all reach upstream.
 const FRESH_FLOOR: Duration = Duration::from_secs(1);
-
-/// The longest a negative answer counts as fresh: the low end of RFC 2308's "values of one to
-/// three hours have been found to work well". What breaks if you change it: raise it
-/// and a newly registered domain stays unresolvable on the network for that long, with no visible
-/// reason.
-const NEGATIVE_CEILING: Duration = Duration::from_secs(60 * 60);
 
 /// The most memory the cache's answers may take together. Entries are evicted oldest-first
 /// past this, as they are past the entry limit. The default 20,000 entries of ordinary
@@ -44,87 +36,41 @@ const MEMORY_BUDGET: usize = 64 * 1024 * 1024;
 /// records; real answers rarely come close.
 const MAX_ENTRY_MEMORY: usize = 32 * 1024;
 
-/// Answers that may be remembered: records, or an upstream explicitly saying there are none
-/// (RFC 2308 negative caching).
-///
-/// SERVFAIL is deliberately absent: that is a failure, not an answer. Cached, a domain whose
-/// name servers have since been fixed would keep failing on the network for the cache lifetime.
-#[derive(Clone, Debug)]
-pub enum Cached {
-    Records(Records),
-    /// The upstream says this name does not exist. `ttl` is how long the device should
-    /// remember that; `proof` is the upstream's evidence, for devices that validate signatures.
-    NameNotFound {
-        ttl: Duration,
-        proof: Proof,
-    },
-    /// The upstream says the name exists but has no records of that type. Apple devices ask
-    /// for AAAA on every IPv4-only domain, so this is the most common kind. `proof` as above.
-    NoRecordsOfType {
-        ttl: Duration,
-        proof: Proof,
-    },
+/// How long `answer` counts as fresh in the cache: records use their minimum TTL, negative
+/// answers (RFC 2308 negative caching) use their own, each clamped between the floor and the
+/// relevant ceiling.
+fn fresh_for(answer: &Settled) -> Duration {
+    match answer {
+        Settled::Records(records) => records
+            .min_ttl()
+            .unwrap_or(FRESH_FLOOR)
+            .clamp(FRESH_FLOOR, FRESH_CEILING),
+        Settled::NameNotFound { ttl, .. } | Settled::NoRecordsOfType { ttl, .. } => {
+            (*ttl).clamp(FRESH_FLOOR, MAX_NEGATIVE_TTL)
+        }
+    }
 }
 
-impl Cached {
-    /// How long this counts as fresh in the cache: records use their minimum TTL, negative
-    /// answers use their own, each clamped between the floor and the relevant ceiling.
-    fn fresh_for(&self) -> Duration {
-        match self {
-            Self::Records(records) => records
-                .min_ttl()
-                .unwrap_or(FRESH_FLOOR)
-                .clamp(FRESH_FLOOR, FRESH_CEILING),
-            Self::NameNotFound { ttl, .. } | Self::NoRecordsOfType { ttl, .. } => {
-                (*ttl).clamp(FRESH_FLOOR, NEGATIVE_CEILING)
-            }
-        }
-    }
-
-    /// Roughly how much memory this answer takes once stored: its records, or for a negative
-    /// answer its proof, plus the entry itself.
-    fn memory(&self) -> usize {
-        let records = match self {
-            Self::Records(records) => records.memory_estimate(),
-            Self::NameNotFound { proof, .. } | Self::NoRecordsOfType { proof, .. } => {
-                proof.memory_estimate()
-            }
-        };
-        // The query is stored twice: as the map key and in the recency order.
-        records
-            .saturating_add(std::mem::size_of::<Entry>())
-            .saturating_add(2 * std::mem::size_of::<Query>())
-    }
-
-    /// Returns a copy whose TTL has the time spent in the cache subtracted, with a floor of
-    /// one second (same reasoning as [`Records::aged`]).
-    fn aged(&self, elapsed: Duration) -> Self {
-        let left = |ttl: &Duration| ttl.saturating_sub(elapsed).max(FRESH_FLOOR);
-        match self {
-            Self::Records(records) => Self::Records(records.aged(elapsed)),
-            Self::NameNotFound { ttl, proof } => Self::NameNotFound {
-                ttl: left(ttl),
-                proof: proof.aged(elapsed),
-            },
-            Self::NoRecordsOfType { ttl, proof } => Self::NoRecordsOfType {
-                ttl: left(ttl),
-                proof: proof.aged(elapsed),
-            },
-        }
-    }
+/// Roughly how much memory `answer` takes once stored: itself plus the entry holding it.
+fn entry_memory(answer: &Settled) -> usize {
+    // The query is stored twice: as the map key and in the recency order.
+    answer
+        .memory_estimate()
+        .saturating_add(std::mem::size_of::<Entry>())
+        .saturating_add(2 * std::mem::size_of::<Query>())
 }
 
 /// The result of a cache lookup.
 #[derive(Debug)]
 pub enum Hit {
     /// Still fresh; may be returned to the user directly.
-    Fresh(Cached),
+    Fresh(Settled),
     /// Expired, but not beyond the stale window.
     ///
     /// **Only usable while every upstream is unreachable** — under Strict Privacy that is
     /// the only way to keep the network online. Using it while the upstreams are healthy
     /// means serving stale data for no reason at all.
-    Stale(Cached),
+    Stale(Settled),
     /// Nothing usable.
     Miss,
 }
@@ -151,7 +97,7 @@ struct Inner {
 
 #[derive(Debug)]
 struct Entry {
-    answer: Cached,
+    answer: Settled,
     stored_at: Instant,
     fresh_until: Instant,
     tick: u64,
@@ -183,8 +129,12 @@ impl Cache {
     }
 
     /// Writes one answer. Freshness is determined by the answer's own TTL, clamped between
-    /// the bounds; see [`Cached`].
-    pub fn insert(&self, query: Query, answer: Cached) {
+    /// the bounds.
+    ///
+    /// Only a [`Settled`] answer can be stored, never an upstream's SERVFAIL: that is a
+    /// failure, not an answer. Cached, a domain whose name servers have since been fixed would
+    /// keep failing on the network for the cache lifetime.
+    pub fn insert(&self, query: Query, answer: Settled) {
         self.insert_at(query, answer, Instant::now());
     }
 
@@ -221,9 +171,9 @@ impl Cache {
         }
     }
 
-    fn insert_at(&self, query: Query, answer: Cached, now: Instant) {
-        let ttl = answer.fresh_for();
-        let memory = answer.memory();
+    fn insert_at(&self, query: Query, answer: Settled, now: Instant) {
+        let ttl = fresh_for(&answer);
+        let memory = entry_memory(&answer);
 
         let mut inner = self.lock();
         // The older answer goes even when the new one is too large to keep: it is no longer
@@ -316,7 +266,7 @@ impl Inner {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dns::{Name, RecordType};
+    use crate::dns::{Name, Proof, RecordType, Records};
 
     fn query(name: &str) -> Query {
         Query::new(Name::parse(name), RecordType::A)
@@ -331,19 +281,19 @@ mod tests {
     #[test]
     fn a_negative_answers_proof_counts_against_memory() {
         let ttl = Duration::from_secs(600);
-        let bare = Cached::NameNotFound {
+        let bare = Settled::NameNotFound {
             ttl,
             proof: Proof::default(),
         };
-        let proven = Cached::NameNotFound {
+        let proven = Settled::NameNotFound {
             ttl,
             proof: Proof::for_zone(&Name::parse("example.com")),
         };
         assert_eq!(
-            bare.memory(),
+            entry_memory(&bare),
             std::mem::size_of::<Entry>() + 2 * std::mem::size_of::<Query>()
         );
-        assert!(proven.memory() > bare.memory());
+        assert!(entry_memory(&proven) > entry_memory(&bare));
     }
 
     #[test]
@@ -357,7 +307,7 @@ mod tests {
         let now = Instant::now();
         c.insert_at(
             query("a.example.com"),
-            Cached::Records(Records::default()),
+            Settled::Records(Records::default()),
             now,
         );
         assert!(matches!(
@@ -372,7 +322,7 @@ mod tests {
         let now = Instant::now();
         c.insert_at(
             query("a.example.com"),
-            Cached::Records(Records::default()),
+            Settled::Records(Records::default()),
             now,
         );
         // An empty record set has no TTL, so the one-second floor applies.
@@ -389,7 +339,7 @@ mod tests {
         let now = Instant::now();
         c.insert_at(
             query("a.example.com"),
-            Cached::Records(Records::default()),
+            Settled::Records(Records::default()),
             now,
         );
         let way_later = now + Duration::from_secs(120);
@@ -404,11 +354,11 @@ mod tests {
         );
     }
 
-    fn addresses(count: u16) -> Cached {
+    fn addresses(count: u16) -> Settled {
         let addresses: Vec<std::net::IpAddr> = (0..count)
             .map(|i| std::net::Ipv4Addr::new(203, 0, 113, (i % 250) as u8).into())
             .collect();
-        Cached::Records(Records::from_addresses(
+        Settled::Records(Records::from_addresses(
             &Name::parse("big.example.com"),
             Duration::from_secs(300),
             &addresses,
@@ -442,7 +392,7 @@ mod tests {
     /// Should not change: the newest answer survives.
     #[test]
     fn the_memory_budget_evicts_the_oldest_answers() {
-        let one = addresses(20).memory();
+        let one = entry_memory(&addresses(20));
         let c = Cache {
             memory_budget: 3 * one,
             ..Cache::new(100, Duration::from_secs(60))
@@ -471,7 +421,7 @@ mod tests {
     fn the_memory_count_follows_every_removal() {
         let c = Cache::new(2, Duration::from_secs(60));
         let now = Instant::now();
-        let one = addresses(3).memory();
+        let one = entry_memory(&addresses(3));
         c.insert_at(query("a.example.com"), addresses(3), now);
         c.insert_at(query("a.example.com"), addresses(3), now);
         assert_eq!(c.memory(), one, "a rewrite replaces, it does not add");
@@ -496,13 +446,13 @@ mod tests {
         let c = cache();
         let now = Instant::now();
         for name in ["a.example.com", "b.example.com", "c.example.com"] {
-            c.insert_at(query(name), Cached::Records(Records::default()), now);
+            c.insert_at(query(name), Settled::Records(Records::default()), now);
         }
         assert_eq!(c.len(), 3);
 
         c.insert_at(
             query("d.example.com"),
-            Cached::Records(Records::default()),
+            Settled::Records(Records::default()),
             now,
         );
         assert_eq!(c.len(), 3, "capacity must not be exceeded");
@@ -521,13 +471,13 @@ mod tests {
         let c = cache();
         let now = Instant::now();
         for name in ["a.example.com", "b.example.com", "c.example.com"] {
-            c.insert_at(query(name), Cached::Records(Records::default()), now);
+            c.insert_at(query(name), Settled::Records(Records::default()), now);
         }
         // Reading a makes it no longer the least recently used.
         let _ = c.get_at(&query("a.example.com"), now);
         c.insert_at(
             query("d.example.com"),
-            Cached::Records(Records::default()),
+            Settled::Records(Records::default()),
             now,
         );
 
@@ -553,7 +503,7 @@ mod tests {
         for _ in 0..5 {
             c.insert_at(
                 query("a.example.com"),
-                Cached::Records(Records::default()),
+                Settled::Records(Records::default()),
                 now,
             );
         }
@@ -572,7 +522,7 @@ mod tests {
         let q = query("www.apple.com");
         let records =
             Records::from_addresses(q.name(), 24 * HOUR, &["17.253.144.10".parse().unwrap()]);
-        c.insert_at(q.clone(), Cached::Records(records), now);
+        c.insert_at(q.clone(), Settled::Records(records), now);
 
         assert!(matches!(c.get_at(&q, now + 23 * HOUR), Hit::Fresh(_)));
         assert!(
@@ -596,7 +546,7 @@ mod tests {
         let now = Instant::now();
         c.insert_at(
             query("typo.example.com"),
-            Cached::NameNotFound {
+            Settled::NameNotFound {
                 ttl: Duration::from_secs(300),
                 proof: crate::dns::Proof::default(),
             },
@@ -604,12 +554,12 @@ mod tests {
         );
         assert!(matches!(
             c.get_at(&query("typo.example.com"), now + Duration::from_secs(100)),
-            Hit::Fresh(Cached::NameNotFound { ttl, .. }) if ttl == Duration::from_secs(200)
+            Hit::Fresh(Settled::NameNotFound { ttl, .. }) if ttl == Duration::from_secs(200)
         ));
 
         c.insert_at(
             query("ipv4only.example.com"),
-            Cached::NoRecordsOfType {
+            Settled::NoRecordsOfType {
                 ttl: Duration::from_secs(60),
                 proof: crate::dns::Proof::default(),
             },
@@ -620,7 +570,7 @@ mod tests {
                 &query("ipv4only.example.com"),
                 now + Duration::from_secs(61)
             ),
-            Hit::Stale(Cached::NoRecordsOfType { .. })
+            Hit::Stale(Settled::NoRecordsOfType { .. })
         ));
     }
 
@@ -633,7 +583,7 @@ mod tests {
         let q = query("new-domain.example.com");
         c.insert_at(
             q.clone(),
-            Cached::NameNotFound {
+            Settled::NameNotFound {
                 ttl: Duration::from_secs(86_400),
                 proof: crate::dns::Proof::default(),
             },

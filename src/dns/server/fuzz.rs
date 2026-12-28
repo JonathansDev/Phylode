@@ -18,7 +18,7 @@ use hickory_server::server::{Request, ResponseHandler, ResponseInfo};
 use hickory_server::zone_handler::MessageResponse;
 
 use super::handler::{Handler, send};
-use crate::dns::{Query, Responder, Response};
+use crate::dns::{Query, Responder, Response, Settled};
 
 /// Uses the packet's last byte to pick which response the responder returns and whether the
 /// source is admitted, so every response shape gets fed strange names.
@@ -35,14 +35,14 @@ impl Responder for PickedResponder {
         };
         match self.0 % 5 {
             0 => Response::Blocked { ttl },
-            1 => Response::NotFound {
+            1 => Response::Settled(Settled::NameNotFound {
                 ttl,
                 proof: crate::dns::Proof::default(),
-            },
-            2 => Response::NoRecords {
+            }),
+            2 => Response::Settled(Settled::NoRecordsOfType {
                 ttl,
                 proof: crate::dns::Proof::default(),
-            },
+            }),
             3 => Response::Failure,
             _ => Response::Ignored,
         }

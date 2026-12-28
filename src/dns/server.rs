@@ -402,7 +402,7 @@ impl Drop for TcpSlot {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dns::{Name, Query, RecordType, Response, Signatures};
+    use crate::dns::{Name, Query, RecordType, Response, Settled, Signatures};
     use hickory_proto::op::{Edns, Message, MessageType, Query as WireQuery, ResponseCode};
     use hickory_proto::rr::{
         DNSClass, Name as WireName, RData, Record, RecordType as WireRecordType,
@@ -415,10 +415,10 @@ mod tests {
 
     impl Responder for AlwaysNotFound {
         async fn respond(&self, _query: &Query, _client: IpAddr) -> Response {
-            Response::NotFound {
+            Response::Settled(Settled::NameNotFound {
                 ttl: Duration::from_secs(2),
                 proof: crate::dns::Proof::default(),
-            }
+            })
         }
 
         fn admits(&self, _client: IpAddr) -> bool {
@@ -434,11 +434,11 @@ mod tests {
         async fn respond(&self, query: &Query, _client: IpAddr) -> Response {
             let addresses: Vec<IpAddr> =
                 (1..=40u8).map(|n| IpAddr::from([203, 0, 113, n])).collect();
-            Response::Answer(crate::dns::Records::from_addresses(
+            Response::Settled(Settled::Records(crate::dns::Records::from_addresses(
                 query.name(),
                 Duration::from_secs(60),
                 &addresses,
-            ))
+            )))
         }
 
         fn admits(&self, _client: IpAddr) -> bool {
@@ -452,10 +452,10 @@ mod tests {
 
     impl Responder for AdmitsOnly {
         async fn respond(&self, _query: &Query, _client: IpAddr) -> Response {
-            Response::NotFound {
+            Response::Settled(Settled::NameNotFound {
                 ttl: Duration::from_secs(2),
                 proof: crate::dns::Proof::default(),
-            }
+            })
         }
 
         fn admits(&self, client: IpAddr) -> bool {
@@ -483,10 +483,10 @@ mod tests {
     impl Responder for Counting {
         async fn respond(&self, _query: &Query, _client: IpAddr) -> Response {
             self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            Response::NotFound {
+            Response::Settled(Settled::NameNotFound {
                 ttl: Duration::from_secs(2),
                 proof: crate::dns::Proof::default(),
-            }
+            })
         }
 
         fn admits(&self, _client: IpAddr) -> bool {
@@ -797,15 +797,15 @@ mod tests {
     impl Responder for Signed {
         async fn respond(&self, query: &Query, _client: IpAddr) -> Response {
             if query.record_type() == RecordType::A {
-                return Response::Answer(crate::dns::Records::signed(
+                return Response::Settled(Settled::Records(crate::dns::Records::signed(
                     query.name(),
                     IpAddr::from([203, 0, 113, 9]),
-                ));
+                )));
             }
-            Response::NotFound {
+            Response::Settled(Settled::NameNotFound {
                 ttl: Duration::from_secs(600),
                 proof: crate::dns::Proof::for_zone(&Name::parse("example.com")),
-            }
+            })
         }
 
         fn admits(&self, _client: IpAddr) -> bool {

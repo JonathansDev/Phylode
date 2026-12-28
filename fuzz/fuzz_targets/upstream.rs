@@ -6,8 +6,8 @@
 use std::time::Duration;
 
 use libfuzzer_sys::fuzz_target;
-use phylode::cache::{Cache, Cached};
-use phylode::dns::{Name, Query, RecordType};
+use phylode::cache::Cache;
+use phylode::dns::{Name, Query, RecordType, Settled};
 use phylode::policy::RebindGuard;
 
 fuzz_target!(|data: &[u8]| {
@@ -34,6 +34,6 @@ fuzz_target!(|data: &[u8]| {
 
     let cache = Cache::new(4, Duration::from_secs(12 * 60 * 60));
     let query = Query::new(Name::parse("example.com"), RecordType::A);
-    cache.insert(query.clone(), Cached::Records(records));
+    cache.insert(query.clone(), Settled::Records(records));
     let _ = cache.get(&query);
 });
