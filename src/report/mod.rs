@@ -195,11 +195,15 @@ impl Summary {
             "servfail" => self.servfail_queries += 1,
             "dnssec-bogus" => {
                 self.dnssec_bogus += 1;
-                tally(&mut self.dnssec_bogus_by_domain, *name, truncated);
+                if domain_known {
+                    tally(&mut self.dnssec_bogus_by_domain, *name, truncated);
+                }
             }
             "rebind" => {
                 self.rebind_blocked += 1;
-                tally(&mut self.rebind_by_domain, *name, truncated);
+                if domain_known {
+                    tally(&mut self.rebind_by_domain, *name, truncated);
+                }
             }
             _ => {}
         }
@@ -339,10 +343,12 @@ impl Summary {
             for (domain, count) in sorted_desc(&self.rebind_by_domain).into_iter().take(TOP_N) {
                 out.push_str(&format!("      · {domain}: {count}\n"));
             }
-            out.push_str(
-                "      If one of these is yours, such as a remote-access name for a device at \
+            if !self.rebind_by_domain.is_empty() {
+                out.push_str(
+                    "      If one of these is yours, such as a remote-access name for a device at \
                  home, add `internal_domain = <name>` to the configuration file\n",
-            );
+                );
+            }
         }
 
         // Not counted as "blocked": no list matched. The domains are named so that a site the
@@ -1024,6 +1030,37 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("None were used"), "{text}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Should change: at Zero, answers refused for a bad signature or for pointing inward are
+    /// counted without listing "-" as the domain.
+    /// Should not change: both counts are still reported, and a journal that keeps domains
+    /// still lists them.
+    #[test]
+    fn a_zero_journal_names_no_domain_for_refused_answers() {
+        let dir = write_fixture("zero-refused");
+        let lines = "\
+2026-09-14 00:00:00\t0.0.0.0\t-\t-\tdnssec-bogus\t-
+2026-09-14 00:00:00\t0.0.0.0\t-\t-\trebind\t-
+";
+        std::fs::write(dir.join("2026-09-14.tsv"), lines).unwrap();
+        let text = Summary::gather(&dir, &one_day()).render();
+        assert!(!text.contains("· -:"), "{text}");
+        assert!(
+            text.contains("1 answers failed signature validation"),
+            "{text}"
+        );
+        assert!(text.contains("also dropped 1 answers"), "{text}");
+        assert!(!text.contains("If one of these is yours"), "{text}");
+
+        std::fs::write(
+            dir.join("2026-09-14.tsv"),
+            lines.replace("\t-\t-\t", "\tshop.example.com\tA\t"),
+        )
+        .unwrap();
+        let text = Summary::gather(&dir, &one_day()).render();
+        assert_eq!(text.matches("      · shop.example.com: 1").count(), 2);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
