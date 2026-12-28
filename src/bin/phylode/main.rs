@@ -635,10 +635,9 @@ fn feedback(config_path: &Path) -> ExitCode {
                 continue;
             };
             let text = journal::printable(&text);
-            facts.events.extend(text.lines().filter_map(|line| {
-                let mut fields = line.split('\t');
-                Some((fields.next()?.to_string(), fields.next()?.to_string()))
-            }));
+            facts
+                .events
+                .extend(text.lines().filter_map(journal::LoggedEvent::parse));
         }
     }
 

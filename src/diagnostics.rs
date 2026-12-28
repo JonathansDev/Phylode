@@ -13,7 +13,7 @@ use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr};
 
 use crate::config::{Config, ConfigError, UpstreamProtocol};
-use crate::journal::EventKind;
+use crate::journal::LoggedEvent;
 
 /// How many of the most recent service events are listed, by time and kind only.
 const RECENT_EVENTS: usize = 15;
@@ -37,8 +37,9 @@ pub struct Facts<'a> {
     pub blocklist_ages: Vec<Option<u64>>,
     pub allowlist_entries: Option<usize>,
     pub user_blocklist_entries: Option<usize>,
-    /// Service events from the last week, oldest first: (local time, kind code).
-    pub events: Vec<(String, String)>,
+    /// Service events from the last week, oldest first. Only their time and kind are printed:
+    /// the detail can name a device or a domain.
+    pub events: Vec<LoggedEvent>,
     /// The end of the service log, or why it could not be read.
     pub log: Result<String, String>,
 }
@@ -144,29 +145,25 @@ fn render_lists(out: &mut String, facts: &Facts) {
     );
 }
 
-fn render_events(out: &mut String, events: &[(String, String)]) {
+fn render_events(out: &mut String, events: &[LoggedEvent]) {
     let _ = writeln!(out, "\nService events, last 7 days:");
     if events.is_empty() {
         out.push_str("  none recorded\n");
         return;
     }
     let mut counts: Vec<(&str, usize)> = Vec::new();
-    for (_, kind) in events {
-        match counts.iter_mut().find(|(seen, _)| seen == kind) {
+    for code in events.iter().map(LoggedEvent::code) {
+        match counts.iter_mut().find(|(seen, _)| *seen == code) {
             Some((_, count)) => *count += 1,
-            None => counts.push((kind, 1)),
+            None => counts.push((code, 1)),
         }
     }
     for (kind, count) in counts {
         let _ = writeln!(out, "  {kind}: {count}");
     }
     let _ = writeln!(out, "Most recent {RECENT_EVENTS}:");
-    for (time, kind) in &events[events.len().saturating_sub(RECENT_EVENTS)..] {
-        let label = match EventKind::from_wire(kind) {
-            Some(known) => known.label(),
-            None => kind.as_str(),
-        };
-        let _ = writeln!(out, "  {time} {label}");
+    for event in &events[events.len().saturating_sub(RECENT_EVENTS)..] {
+        let _ = writeln!(out, "  {} {}", event.time(), event.label());
     }
 }
 
@@ -384,13 +381,13 @@ mod tests {
             blocklist_ages: vec![Some(0), None],
             allowlist_entries: Some(3),
             user_blocklist_entries: None,
-            events: vec![
-                ("2026-09-14 20:00:00".to_string(), "started".to_string()),
-                (
-                    "2026-09-14 20:00:01".to_string(),
-                    "rate-limited".to_string(),
-                ),
-            ],
+            events: [
+                "2026-09-14 20:00:00\tstarted\tPhylode started serving",
+                "2026-09-14 20:00:01\trate-limited\tsomeone-phone asked too often",
+            ]
+            .into_iter()
+            .filter_map(LoggedEvent::parse)
+            .collect(),
             log: Ok("Self health check running; test queries go to 192.168.1.20:53\n".to_string()),
         };
         let report = render(&facts);
