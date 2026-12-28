@@ -15,25 +15,8 @@ use std::path::Path;
 
 use super::Version;
 use crate::journal::{self, Civil, LocalZone};
+use crate::paths::{HISTORY_PATH, INSTALLED_PATH, REJECTED_PATH, TRIED_PATH};
 use crate::replace::{Owner, replace_file};
-
-/// The folder itself: root's, readable by everyone so `phylode status` and the weekly summary
-/// need no sudo, writable only by root because the helper runs what it finds here as root.
-pub const STATE_DIR: &str = "/usr/local/libexec/phylode";
-/// `<version>\t<source>`, written by every successful install.
-pub const INSTALLED_PATH: &str = "/usr/local/libexec/phylode/installed";
-/// One record per line; see [`Record`].
-pub const HISTORY_PATH: &str = "/usr/local/libexec/phylode/history.tsv";
-/// Versions never to try again, one per line.
-pub const REJECTED_PATH: &str = "/usr/local/libexec/phylode/rejected";
-/// `<version>\t<YYYY-MM-DD>`: the version the helper last ran an install of, and the day.
-pub const TRIED_PATH: &str = "/usr/local/libexec/phylode/tried";
-/// Where the helper copies Homebrew's download before checking it.
-pub const INCOMING_PATH: &str = "/usr/local/libexec/phylode/incoming";
-/// The files `install` replaced, kept until the next install.
-pub const PREVIOUS_DIR: &str = "/usr/local/libexec/phylode/previous";
-/// Held by the helper while it runs, so only one runs at a time.
-pub const LOCK_PATH: &str = "/usr/local/libexec/phylode/lock";
 
 /// Where the installed copy came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

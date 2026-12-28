@@ -10,12 +10,13 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
 use super::{
-    BINARY_PATH, GATEKEEPER_PLIST_PATH, InstallError, LEGACY_UPDATE_SCRIPT_PATH, NEWSYSLOG_PATH,
-    UPDATE_PLIST_PATH, UPGRADE_PLIST_PATH, clear_unless, io_error, make_dir, remove_if_present,
-    set_owner_and_mode,
+    InstallError, clear_unless, io_error, make_dir, remove_if_present, set_owner_and_mode,
+};
+use crate::paths::{
+    BINARY_PATH, GATEKEEPER_PLIST_PATH, LEGACY_UPDATE_SCRIPT_PATH, NEWSYSLOG_PATH, PREVIOUS_DIR,
+    UPDATE_PLIST_PATH, UPGRADE_PLIST_PATH,
 };
 use crate::replace::{Owner, replace_file};
-use crate::upgrade::state::PREVIOUS_DIR;
 
 /// Everything `install` replaces that decides what runs. Each name is distinct, so the copies
 /// sit side by side in [`PREVIOUS_DIR`].

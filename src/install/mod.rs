@@ -3,8 +3,9 @@
 //! helper runs the same `install` for a new version from Homebrew.
 //!
 //! What breaks if you change it: the three plists, the daily list updater and the default
-//! configuration are compiled in from `deploy/`, and the paths they contain must match the
-//! constants below. `tests/deploy_contract.rs` checks the files agree with each other.
+//! configuration are compiled in from `deploy/`, and must name the paths in
+//! `paths.rs`, which its test checks. `tests/deploy_contract.rs` checks the files agree with
+//! each other.
 
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -19,6 +20,11 @@ use crate::config::Config;
 use crate::dns::self_probe;
 use crate::health::PROBE_NAME;
 use crate::journal;
+use crate::paths::{
+    BINARY_PATH, CONFIG_PATH, ETC_DIR, GATEKEEPER_PLIST_PATH, HISTORY_PATH, INCOMING_PATH,
+    INSTALLED_PATH, JOURNAL_DIR, LEGACY_UPDATE_SCRIPT_PATH, LISTS_DIR, LOG_DIR, NEWSYSLOG_PATH,
+    SERVICE_LOG, SERVICE_LOGS, STATE_DIR, UPDATE_PLIST_PATH, UPGRADE_PLIST_PATH,
+};
 use crate::policy;
 use crate::replace::{self, Owner, replace_file, staged_path};
 use crate::report::archive;
@@ -38,37 +44,10 @@ use previous::Previous;
 
 pub use switch::{SwitchedOn, network_address, off, on, this_mac_uses_it};
 
-/// Where `install` writes the configuration, and where every command reads it by default.
-pub const CONFIG_PATH: &str = "/usr/local/etc/phylode.conf";
-
 const SERVICE_USER: &str = "_phylode";
 const GATEKEEPER_LABEL: &str = "com.Phylode.gatekeeper";
 const UPDATE_LABEL: &str = "com.Phylode.blocklist-update";
 const UPGRADE_LABEL: &str = "com.Phylode.upgrade";
-const GATEKEEPER_PLIST_PATH: &str = "/Library/LaunchDaemons/com.Phylode.gatekeeper.plist";
-const UPDATE_PLIST_PATH: &str = "/Library/LaunchDaemons/com.Phylode.blocklist-update.plist";
-const UPGRADE_PLIST_PATH: &str = "/Library/LaunchDaemons/com.Phylode.upgrade.plist";
-/// A copy of the list update script left by a 1.1 install, whose job ran it with `bash`.
-/// Install and uninstall remove it.
-const LEGACY_UPDATE_SCRIPT_PATH: &str = "/usr/local/libexec/phylode-update-lists";
-const NEWSYSLOG_PATH: &str = "/etc/newsyslog.d/phylode.conf";
-/// The installed copy: the only program the three launchd jobs run, at a path that never
-/// changes from one version to the next, because macOS lists background items by path.
-const BINARY_PATH: &str = "/usr/local/bin/phylode";
-const ETC_DIR: &str = "/usr/local/etc/phylode";
-const LISTS_DIR: &str = "/usr/local/etc/phylode/lists";
-const LOG_DIR: &str = "/var/log/phylode";
-/// The logs launchd writes for the three jobs (`StandardOutPath`, `StandardErrorPath`), which
-/// newsyslog rotates as root. Created by `install` and handed to the service account.
-const SERVICE_LOGS: [&str; 4] = [
-    SERVICE_LOG,
-    "/var/log/phylode/stdout.log",
-    "/var/log/phylode/update.log",
-    "/var/log/phylode/upgrade.log",
-];
-/// The only folder under [`LOG_DIR`] the service account can write in: the configuration's
-/// default `journal_dir`, and the one `deploy/phylode.conf` names.
-const JOURNAL_DIR: &str = crate::config::DEFAULT_JOURNAL_DIR;
 
 const GATEKEEPER_PLIST: &str = include_str!("../../deploy/com.Phylode.gatekeeper.plist");
 const UPDATE_PLIST: &str = include_str!("../../deploy/com.Phylode.blocklist-update.plist");
@@ -94,9 +73,6 @@ const STOPPED_AFTER_MISSES: u32 = 3;
 /// How long `install` and `uninstall` wait for launchd to unload a job. launchd gives a job
 /// 20 seconds to exit after SIGTERM (`ExitTimeOut`), so this allows for that.
 const BOOTOUT_WAIT: Duration = Duration::from_secs(25);
-
-/// The service's error log, as set by `StandardErrorPath` in the gatekeeper plist.
-pub const SERVICE_LOG: &str = "/var/log/phylode/stderr.log";
 
 const LAUNCHCTL: &str = "/bin/launchctl";
 const SOCKETFILTERFW: &str = "/usr/libexec/ApplicationFirewall/socketfilterfw";
@@ -187,14 +163,14 @@ fn put_back_state(answering: &bool) -> String {
 }
 
 /// The folders `install` writes into as root, whose contents the boot service, the upgrade
-/// helper or `sudo phylode` later run. Adding a path to the constants above means adding its
-/// folder here.
+/// helper or `sudo phylode` later run. A path added to `paths.rs` that
+/// `install` writes needs its folder here.
 const PROTECTED_DIRS: [&str; 7] = [
     "/etc/newsyslog.d",
     "/usr/local/bin",
     "/usr/local/etc",
     "/usr/local/libexec",
-    state::STATE_DIR,
+    STATE_DIR,
     "/Library/LaunchDaemons",
     "/var/log",
 ];
@@ -222,7 +198,7 @@ impl Origin {
     }
 
     fn of(program: &Path) -> Self {
-        if program == Path::new(state::INCOMING_PATH) {
+        if program == Path::new(INCOMING_PATH) {
             Self::Upgrade
         } else if program.starts_with(crate::upgrade::HOMEBREW_PREFIX) {
             Self::Homebrew
@@ -290,7 +266,7 @@ fn record_upgrade(result: &Result<(), InstallError>, version: Version, before: O
         },
     };
     if let Err(error) = state::record(change) {
-        log_line!("Warning: could not write {}: {error}", state::HISTORY_PATH);
+        log_line!("Warning: could not write {}: {error}", HISTORY_PATH);
     }
 }
 
@@ -311,7 +287,7 @@ fn install_from(origin: Origin, before: Option<Installed>) -> Result<(), Install
     let service_gid = directory_id(&format!("/Groups/{SERVICE_USER}"), "PrimaryGroupID")?;
 
     // Only root may change what the helper later runs as root.
-    make_dir(Path::new(state::STATE_DIR), 0o755, 0, 0)?;
+    make_dir(Path::new(STATE_DIR), 0o755, 0, 0)?;
     let previous = Previous::keep()?;
     if previous.is_some() {
         step("Keeping the installed version, to put it back if this one does not keep answering");
@@ -417,7 +393,7 @@ fn install_from(origin: Origin, before: Option<Installed>) -> Result<(), Install
         );
     }
     write_file(
-        Path::new(state::INSTALLED_PATH),
+        Path::new(INSTALLED_PATH),
         &Installed::new(version, source).wire(),
         0o644,
         Owner::ROOT,
@@ -647,7 +623,7 @@ pub fn uninstall() -> Result<Vec<String>, InstallError> {
     }
     // Left behind only by an install of 1.0 that stopped between copying and renaming.
     remove_if_present(&Path::new(BINARY_PATH).with_extension("new"))?;
-    clear_unless(Path::new(state::STATE_DIR), |_| false)?;
+    clear_unless(Path::new(STATE_DIR), |_| false)?;
     Ok(restored)
 }
 
@@ -1019,7 +995,7 @@ mod tests {
     fn where_the_program_runs_from_decides_where_upgrades_come_from() {
         let cellar = Path::new("/opt/homebrew/Cellar/phylode/1.2.0/bin/phylode");
         assert_eq!(Origin::of(cellar), Origin::Homebrew);
-        assert_eq!(Origin::of(Path::new(state::INCOMING_PATH)), Origin::Upgrade);
+        assert_eq!(Origin::of(Path::new(INCOMING_PATH)), Origin::Upgrade);
         assert_eq!(Origin::of(Path::new(BINARY_PATH)), Origin::Installed);
         let built = Path::new("/private/tmp/Phylode/target/release/phylode");
         assert_eq!(Origin::of(built), Origin::Elsewhere);
