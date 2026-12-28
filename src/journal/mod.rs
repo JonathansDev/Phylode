@@ -9,6 +9,7 @@
 //! far better than stalling a query.
 
 mod civil;
+mod line;
 mod writer;
 
 use std::borrow::Cow;
@@ -22,6 +23,7 @@ use std::time::{Duration, Instant, SystemTime};
 use crate::config::JournalDetail;
 
 pub use civil::{Civil, LocalZone};
+pub use line::{LoggedEvent, LoggedQuery, printable, started_detail};
 pub(crate) use writer::{DIR_MODE, FILE_MODE};
 pub use writer::{FLUSH_INTERVAL, WriterError};
 
@@ -43,6 +45,36 @@ const EXIT_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a flush waits before trying a full channel again. What breaks if you change it:
 /// much longer and an exit waits past the moment the writer made room; much shorter spins.
 const FLUSH_RETRY: Duration = Duration::from_millis(10);
+
+/// Writes [`Disposition`]'s and [`EventKind`]'s journal codes, and reads them back, from one
+/// table. What breaks if you change it: a variant missing from its table does not compile,
+/// where a second list for reading would forget it and the weekly summary would skip it.
+macro_rules! journal_codes {
+    ($kind:ident { $($variant:ident => $code:literal,)+ }) => {
+        impl $kind {
+            #[cfg(test)]
+            const ALL: &[Self] = &[$(Self::$variant,)+];
+
+            /// The code written into the journal file. This is part of the file format;
+            /// changing it makes existing files unreadable.
+            pub fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $code,)+
+                }
+            }
+
+            /// Recognizes a code read back from a journal file. Returns `None` for unknown
+            /// codes: an old journal file may contain ones that no longer exist, and that
+            /// must not make the weekly summary fail.
+            pub fn from_wire(text: &str) -> Option<Self> {
+                match text {
+                    $($code => Some(Self::$variant),)+
+                    _ => None,
+                }
+            }
+        }
+    };
+}
 
 /// How a query was ultimately handled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,23 +112,17 @@ pub enum Disposition {
     Local,
 }
 
-impl Disposition {
-    /// The code written into the journal file. This is part of the file format; changing
-    /// it makes existing files unreadable.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Blocked => "blocked",
-            Self::Allowed => "allowed",
-            Self::FailOpen => "fail-open",
-            Self::Failed => "failed",
-            Self::Overloaded => "overloaded",
-            Self::ServFail => "servfail",
-            Self::DnssecBogus => "dnssec-bogus",
-            Self::Rebind => "rebind",
-            Self::Local => "local",
-        }
-    }
-}
+journal_codes!(Disposition {
+    Blocked => "blocked",
+    Allowed => "allowed",
+    FailOpen => "fail-open",
+    Failed => "failed",
+    Overloaded => "overloaded",
+    ServFail => "servfail",
+    DnssecBogus => "dnssec-bogus",
+    Rebind => "rebind",
+    Local => "local",
+});
 
 /// Something that happened to the service itself, written to a file separate from queries.
 ///
@@ -149,55 +175,24 @@ pub enum EventKind {
     Unresponsive,
 }
 
-/// Every event kind. A new kind must be added here or the weekly summary will not
-/// recognize it. Used by [`EventKind::from_wire`], which has a test guarding against
-/// omissions.
-const ALL_EVENT_KINDS: [EventKind; 14] = [
-    EventKind::Started,
-    EventKind::Stopped,
-    EventKind::BlocklistLoaded,
-    EventKind::BlocklistFailed,
-    EventKind::BlocklistKept,
-    EventKind::BlocklistHeld,
-    EventKind::BlocklistRestored,
-    EventKind::AllowlistFailed,
-    EventKind::UpstreamsDown,
-    EventKind::UpstreamsRecovered,
-    EventKind::RecordsDropped,
-    EventKind::RateLimited,
-    EventKind::OutsideClient,
-    EventKind::Unresponsive,
-];
+journal_codes!(EventKind {
+    Started => "started",
+    Stopped => "stopped",
+    BlocklistLoaded => "blocklist-loaded",
+    BlocklistFailed => "blocklist-failed",
+    BlocklistKept => "blocklist-kept",
+    BlocklistHeld => "blocklist-held",
+    BlocklistRestored => "blocklist-restored",
+    AllowlistFailed => "allowlist-failed",
+    UpstreamsDown => "upstreams-down",
+    UpstreamsRecovered => "upstreams-recovered",
+    RecordsDropped => "records-dropped",
+    RateLimited => "rate-limited",
+    OutsideClient => "outside-client",
+    Unresponsive => "unresponsive",
+});
 
 impl EventKind {
-    /// The code written into the journal file. This is part of the file format; changing
-    /// it makes existing files unreadable.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Started => "started",
-            Self::Stopped => "stopped",
-            Self::BlocklistLoaded => "blocklist-loaded",
-            Self::BlocklistFailed => "blocklist-failed",
-            Self::BlocklistKept => "blocklist-kept",
-            Self::BlocklistHeld => "blocklist-held",
-            Self::BlocklistRestored => "blocklist-restored",
-            Self::AllowlistFailed => "allowlist-failed",
-            Self::UpstreamsDown => "upstreams-down",
-            Self::UpstreamsRecovered => "upstreams-recovered",
-            Self::RecordsDropped => "records-dropped",
-            Self::RateLimited => "rate-limited",
-            Self::OutsideClient => "outside-client",
-            Self::Unresponsive => "unresponsive",
-        }
-    }
-
-    /// Recognizes a code read back from a journal file. Returns `None` for unknown codes —
-    /// an old journal file may contain kinds that no longer exist, and that must not make
-    /// the weekly summary fail.
-    pub fn from_wire(text: &str) -> Option<Self> {
-        ALL_EVENT_KINDS.into_iter().find(|k| k.as_str() == text)
-    }
-
     /// The plain-language form. **The weekly summary prints this, not the wire code above.**
     /// What breaks if you change it: for anyone who does not read the source, this line is
     /// all they see of the event.
@@ -474,17 +469,6 @@ impl Journal {
     }
 }
 
-/// Formats an event as one TSV line: time, kind, detail.
-fn format_event(event: &Event, zone: &LocalZone) -> String {
-    let civil = Civil::from_unix(unix_seconds(event.at), zone);
-    format!(
-        "{}\t{}\t{}\n",
-        civil.timestamp_string(),
-        event.kind.as_str(),
-        sanitize(&event.detail),
-    )
-}
-
 /// What an event file's name starts with; a query file's name is the date alone.
 /// What breaks if you change it: files already on disk keep the old name, so their events stop
 /// appearing in the weekly summary and are never cleaned up.
@@ -509,12 +493,6 @@ pub fn queries_day(file_name: &str) -> Option<&str> {
         [year, month, date] if digits(year, 4) && digits(month, 2) && digits(date, 2) => Some(day),
         _ => None,
     }
-}
-
-/// The detail of the event written each time the service starts. It names the `journal` level
-/// in use, which is how [`older_detail`] tells when lookups were kept at more detail.
-pub fn started_detail(level: JournalDetail) -> String {
-    format!("Phylode started serving; journal = {}", level.name())
 }
 
 /// Lookups kept at more detail than the configured `journal` level.
@@ -550,19 +528,11 @@ pub fn older_detail(directory: &Path, configured: JournalDetail) -> OlderDetail 
             continue;
         };
         for line in text.lines() {
-            let fields: Vec<&str> = line.split('\t').collect();
-            let [time, kind, detail, ..] = fields.as_slice() else {
-                continue;
-            };
-            if *kind != EventKind::Started.as_str() {
-                continue;
+            if let Some(event) = LoggedEvent::parse(line)
+                && let Some(level) = event.started_level()
+            {
+                starts.push((event.day().to_string(), level));
             }
-            let level = detail
-                .rsplit_once("journal = ")
-                .and_then(|(_, level)| JournalDetail::parse(level))
-                .unwrap_or(JournalDetail::All);
-            let day = time.split(' ').next().unwrap_or(time);
-            starts.push((day.to_string(), level));
         }
     }
     let Some(last_richer) = starts
@@ -597,78 +567,9 @@ pub fn unix_now() -> i64 {
     unix_seconds(SystemTime::now())
 }
 
-/// Formats a record as one TSV line. The field order is fixed; changing it makes existing
-/// files inconsistent with new ones.
-///
-/// `detail` decides what the line keeps: `All` everything, `Domains` everything but the device
-/// ([`HIDDEN_DEVICE`]), `Zero` only the day and the outcome, so the weekly summary can still
-/// count. Lines already on disk are never rewritten; they expire with the retention or go with
-/// `phylode forget`.
-fn format_line(record: &Record, zone: &LocalZone, detail: JournalDetail) -> String {
-    let civil = Civil::from_unix(unix_seconds(record.at), zone);
-    let outcome = record.disposition.as_str();
-    match detail {
-        JournalDetail::All | JournalDetail::Domains => format!(
-            "{}\t{}\t{}\t{}\t{outcome}\t{}\n",
-            civil.timestamp_string(),
-            if detail == JournalDetail::All {
-                record.client.to_string()
-            } else {
-                HIDDEN_DEVICE.to_string()
-            },
-            sanitize(&record.name),
-            sanitize(&record.record_type),
-            sanitize(&record.reason),
-        ),
-        JournalDetail::Zero => format!(
-            "{} 00:00:00\t{HIDDEN_DEVICE}\t{HIDDEN}\t{HIDDEN}\t{outcome}\t{HIDDEN}\n",
-            civil.date_string()
-        ),
-    }
-}
-
-/// What a line holds in place of a field the `journal` level leaves out.
-pub const HIDDEN: &str = "-";
-/// What a line holds in place of the device when the `journal` level leaves it out.
-pub const HIDDEN_DEVICE: &str = "0.0.0.0";
-
-/// Strips characters that would break "one record per line, one field per column"; empty
-/// values become `-`.
-///
-/// What breaks if you change it: domain names come off the network and are untrusted input.
-/// Without this substitution, a name containing a newline could forge an entire query entry
-/// in the journal. Empty values become `-` because a trailing empty column is swallowed by
-/// any reader that trims whitespace, silently shortening the row.
-/// Text read back from the journal directory, made safe to print: control characters other
-/// than tabs and line breaks become `_`.
-///
-/// What breaks if you change it: the service account can write those files, so whoever took
-/// it over could hide terminal escape sequences in them; printed as read, they would act on
-/// the administrator's terminal. `sanitize` only covers what this program writes.
-pub fn printable(text: &str) -> String {
-    text.chars()
-        .map(|c| {
-            if c.is_control() && c != '\t' && c != '\n' {
-                '_'
-            } else {
-                c
-            }
-        })
-        .collect()
-}
-
-fn sanitize(value: &str) -> String {
-    if value.is_empty() {
-        return "-".to_string();
-    }
-    value
-        .chars()
-        .map(|c| if c.is_control() || c == '\t' { '_' } else { c })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
+    use super::line::format_line;
     use super::*;
     use std::time::Duration;
 
@@ -707,7 +608,7 @@ mod tests {
     fn every_event_kind_round_trips_and_has_a_plain_language_label() {
         // Symptom of omitting one: the weekly summary treats it as unknown and prints the
         // raw wire code, and "was there a window with no protection" undercounts it.
-        for kind in ALL_EVENT_KINDS {
+        for &kind in EventKind::ALL {
             assert_eq!(
                 EventKind::from_wire(kind.as_str()),
                 Some(kind),

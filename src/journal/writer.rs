@@ -20,8 +20,9 @@ use thiserror::Error;
 use crate::config::JournalDetail;
 
 use super::{
-    Civil, EVENTS_PREFIX, Entry, Event, EventKind, LocalZone, events_file, format_event,
-    format_line, queries_file, unix_seconds,
+    Civil, EVENTS_PREFIX, Entry, Event, EventKind, LocalZone, events_file,
+    line::{format_event, format_line},
+    queries_file, unix_seconds,
 };
 
 /// Directory permissions: the owner (the service account) reads and writes, the group reads,

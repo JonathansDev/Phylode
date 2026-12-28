@@ -15,7 +15,7 @@ use std::hash::Hash;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 
-use crate::journal::{self, EventKind, LocalZone};
+use crate::journal::{self, Disposition, EventKind, LocalZone, LoggedEvent, LoggedQuery};
 use crate::upgrade::state::{self, Record};
 
 pub mod archive;
@@ -43,14 +43,9 @@ const TOP_N: usize = 10;
 /// Anthropic and Cloudflare publish no figure for this.
 const MAX_TRACKED: usize = 100_000;
 
-/// Translates an event code into the sentence the owner reads. Unrecognized codes (kinds
-/// retired since an old journal file was written) are printed verbatim — better than the
-/// line vanishing, because at least the timestamp shows something happened.
-fn event_label(kind: &str) -> &str {
-    match EventKind::from_wire(kind) {
-        Some(known) => known.label(),
-        None => kind,
-    }
+/// When an event happened, what it was and its detail, as the summary prints it.
+fn event_line(event: &LoggedEvent) -> String {
+    format!("{} {} — {}", event.time(), event.label(), event.detail())
 }
 
 /// How much detail the summary prints.
@@ -90,7 +85,7 @@ pub struct Summary {
     /// Queries answered only because the user allowed the domain with `phylode allow`, by
     /// domain. Apple's hard rules are not counted.
     user_allowed_by_domain: HashMap<String, u64>,
-    events: Vec<(String, String, String)>,
+    events: Vec<LoggedEvent>,
     /// Upgrades, versions put back and versions refused on the summary's days.
     upgrades: Vec<Record>,
     unreadable_files: Vec<String>,
@@ -150,62 +145,50 @@ impl Summary {
         blocked_counts: &mut HashMap<String, u64>,
         per_client_domain: &mut HashMap<(String, String), u64>,
     ) {
-        let fields: Vec<&str> = line.split('\t').collect();
-        // Malformed lines are skipped. We write the journal ourselves, but the disk may still
-        // corrupt it.
-        let [_time, client, name, _record_type, disposition, rest @ ..] = fields.as_slice() else {
+        let Some(query) = LoggedQuery::parse(line) else {
             return;
         };
         // What the `journal` setting left out is not counted as a device or domain of its own.
-        let device_known = *client != journal::HIDDEN_DEVICE;
-        let domain_known = *name != journal::HIDDEN;
-        self.hidden_devices |= !device_known;
-        self.hidden_domains |= !domain_known;
+        let (device, domain) = (query.device(), query.domain());
+        self.hidden_devices |= device.is_none();
+        self.hidden_domains |= domain.is_none();
         let truncated = &mut self.truncated;
-        if domain_known && *disposition == "allowed" && rest.first() == Some(&journal::USER_ALLOWED)
-        {
-            tally(&mut self.user_allowed_by_domain, *name, truncated);
+        let mut tally = |table: &mut HashMap<String, u64>, name: Option<&str>| {
+            if let Some(name) = name {
+                count(table, name, truncated);
+            }
+        };
+        if query.allowed_by_user() {
+            tally(&mut self.user_allowed_by_domain, domain);
         }
 
         self.total_queries += 1;
-        if device_known {
-            tally(&mut self.queries_by_client, *client, truncated);
-        }
-        if device_known && domain_known {
-            tally(
-                per_client_domain,
-                &((*client).to_string(), (*name).to_string()),
-                truncated,
-            );
-        }
+        tally(&mut self.queries_by_client, device);
 
-        match *disposition {
-            "blocked" => {
+        match query.outcome() {
+            Some(Disposition::Blocked) => {
                 self.blocked += 1;
-                if device_known {
-                    tally(&mut self.blocked_by_client, *client, truncated);
-                }
-                if domain_known {
-                    tally(blocked_counts, *name, truncated);
-                }
+                tally(&mut self.blocked_by_client, device);
+                tally(blocked_counts, domain);
             }
-            "fail-open" => self.fail_open_queries += 1,
-            "failed" => self.failed_queries += 1,
-            "overloaded" => self.overloaded_queries += 1,
-            "servfail" => self.servfail_queries += 1,
-            "dnssec-bogus" => {
+            Some(Disposition::FailOpen) => self.fail_open_queries += 1,
+            Some(Disposition::Failed) => self.failed_queries += 1,
+            Some(Disposition::Overloaded) => self.overloaded_queries += 1,
+            Some(Disposition::ServFail) => self.servfail_queries += 1,
+            Some(Disposition::DnssecBogus) => {
                 self.dnssec_bogus += 1;
-                if domain_known {
-                    tally(&mut self.dnssec_bogus_by_domain, *name, truncated);
-                }
+                tally(&mut self.dnssec_bogus_by_domain, domain);
             }
-            "rebind" => {
+            Some(Disposition::Rebind) => {
                 self.rebind_blocked += 1;
-                if domain_known {
-                    tally(&mut self.rebind_by_domain, *name, truncated);
-                }
+                tally(&mut self.rebind_by_domain, domain);
             }
-            _ => {}
+            // Counted in the total only.
+            Some(Disposition::Allowed | Disposition::Local) | None => {}
+        }
+        if let (Some(device), Some(domain)) = (device, domain) {
+            let pair = (device.to_string(), domain.to_string());
+            count(per_client_domain, &pair, &mut self.truncated);
         }
     }
 
@@ -221,19 +204,14 @@ impl Summary {
     }
 
     fn absorb_event(&mut self, line: &str) {
-        let fields: Vec<&str> = line.split('\t').collect();
-        let [time, kind, detail, ..] = fields.as_slice() else {
+        let Some(event) = LoggedEvent::parse(line) else {
             return;
         };
         if self.events.len() >= MAX_TRACKED {
             self.truncated = true;
             return;
         }
-        self.events.push((
-            (*time).to_string(),
-            (*kind).to_string(),
-            (*detail).to_string(),
-        ));
+        self.events.push(event);
     }
 
     /// Devices whose query count is markedly higher than the others.
@@ -260,20 +238,18 @@ impl Summary {
     /// The decision lives in [`EventKind::means_unprotected`]; this function deliberately
     /// does not keep a second list — with two lists, adding an event kind updates only one
     /// of them, and the one left behind fails silently.
-    pub fn unprotected_events(&self) -> Vec<&(String, String, String)> {
+    pub fn unprotected_events(&self) -> Vec<&LoggedEvent> {
         self.events
             .iter()
-            .filter(|(_, kind, _)| {
-                EventKind::from_wire(kind).is_some_and(EventKind::means_unprotected)
-            })
+            .filter(|event| event.kind().is_some_and(EventKind::means_unprotected))
             .collect()
     }
 
     /// Whether any records were dropped.
-    pub fn dropped_events(&self) -> Vec<&(String, String, String)> {
+    pub fn dropped_events(&self) -> Vec<&LoggedEvent> {
         self.events
             .iter()
-            .filter(|(_, kind, _)| kind == EventKind::RecordsDropped.as_str())
+            .filter(|event| event.kind() == Some(EventKind::RecordsDropped))
             .collect()
     }
 
@@ -281,7 +257,7 @@ impl Summary {
     pub fn restart_count(&self) -> usize {
         self.events
             .iter()
-            .filter(|(_, kind, _)| kind == EventKind::Started.as_str())
+            .filter(|event| event.kind() == Some(EventKind::Started))
             .count()
     }
 
@@ -437,15 +413,15 @@ impl Summary {
                 self.overloaded_queries
             ));
         }
-        let routine = [EventKind::Started, EventKind::BlocklistLoaded];
-        let notable: Vec<&(String, String, String)> = self
+        let routine = [Some(EventKind::Started), Some(EventKind::BlocklistLoaded)];
+        let notable: Vec<&LoggedEvent> = self
             .events
             .iter()
-            .filter(|(_, kind, _)| !routine.iter().any(|k| k.as_str() == kind))
+            .filter(|event| !routine.contains(&event.kind()))
             .collect();
         let notable_count = notable.len();
-        for (time, kind, detail) in notable {
-            out.push_str(&format!("   · {time} {} — {detail}\n", event_label(kind)));
+        for event in notable {
+            out.push_str(&format!("   · {}\n", event_line(event)));
         }
         for record in &self.upgrades {
             out.push_str(&format!(
@@ -528,11 +504,8 @@ impl Summary {
                     self.fail_open_queries
                 ));
             }
-            for (time, kind, detail) in unprotected {
-                out.push_str(&format!(
-                    "   Warning: {time} {} — {detail}\n",
-                    event_label(kind)
-                ));
+            for event in unprotected {
+                out.push_str(&format!("   Warning: {}\n", event_line(event)));
             }
         }
 
@@ -543,8 +516,12 @@ impl Summary {
         } else if dropped.is_empty() && self.unreadable_files.is_empty() && !self.truncated {
             out.push_str("   No — the journal for this period is complete.\n");
         } else {
-            for (time, _, detail) in dropped {
-                out.push_str(&format!("   Warning: {time} records dropped: {detail}\n"));
+            for event in dropped {
+                out.push_str(&format!(
+                    "   Warning: {} records dropped: {}\n",
+                    event.time(),
+                    event.detail()
+                ));
             }
             for file in &self.unreadable_files {
                 out.push_str(&format!("   Warning: could not read journal file {file}\n"));
@@ -588,7 +565,7 @@ fn for_each_line(path: &Path, mut absorb: impl FnMut(&str)) -> std::io::Result<(
 
 /// Adds one to `key`'s count. A key not yet counted is only added while the table holds fewer
 /// than [`MAX_TRACKED`]; past that, `truncated` is set.
-fn tally<K>(map: &mut HashMap<K::Owned, u64>, key: &K, truncated: &mut bool)
+fn count<K>(map: &mut HashMap<K::Owned, u64>, key: &K, truncated: &mut bool)
 where
     K: ToOwned + Eq + Hash + ?Sized,
     K::Owned: Eq + Hash + Borrow<K>,
