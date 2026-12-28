@@ -8,13 +8,11 @@
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Duration;
 
 use phylode::config::Config;
-use phylode::journal::{self, LocalZone, OlderDetail};
-use phylode::policy::{Allowlist, Lists, held_entries, held_path};
+use phylode::journal::{self, LocalZone};
 use phylode::upgrade::{self, state};
-use phylode::{build, cli, diagnostics, install, paths, report};
+use phylode::{build, cli, diagnostics, install, paths, report, status};
 use phylode::{log_line, out, out_line, plural};
 
 mod service;
@@ -189,7 +187,10 @@ impl Command {
                 domain,
             } => edit(&config_path, &domain, cli::block),
             Self::Status { config_path } => status(&config_path),
-            Self::Feedback { config_path } => feedback(&config_path),
+            Self::Feedback { config_path } => {
+                out!("{}", diagnostics::feedback(&config_path));
+                ExitCode::SUCCESS
+            }
             Self::Report { config_path, days } => weekly_report(&config_path, days),
             Self::Install => {
                 let result = install::install();
@@ -294,192 +295,13 @@ fn status(config_path: &Path) -> ExitCode {
     let Some(config) = load_config(config_path) else {
         return ExitCode::from(2);
     };
-
-    out_line!("{}", version_line(state::Installed::read()));
-    if let Some(record) = state::last_record() {
-        out_line!(
-            "Last upgrade: {} — {}",
-            record.timestamp(),
-            record.change().sentence()
-        );
-    }
-    out_line!("Configuration: {}", config_path.display());
-    let extra: Vec<String> = config
-        .served_networks()
-        .iter()
-        .map(ToString::to_string)
-        .collect();
-    out_line!(
-        "Answers: this Mac and devices on private network ranges{}",
-        if extra.is_empty() {
-            String::new()
-        } else {
-            format!(", plus {}", extra.join(", "))
-        }
-    );
-    match install::network_address(&config) {
-        Some(address) => out_line!("Other devices reach it at: {address}"),
-        None => out_line!("Other devices reach it at: unknown (this Mac is offline)"),
-    }
-    out_line!(
-        "Time zone for journal dates: {} (this Mac's setting)",
-        local_zone().name()
-    );
-    out_line!(
-        "Upstreams: {}, all encrypted; never downgrades to plaintext when unreachable",
-        plural(config.upstreams().len(), "server", "servers")
-    );
-    for upstream in config.upstreams() {
-        out_line!(
-            "  · {:?} {} (certificate name {})",
-            upstream.protocol(),
-            upstream.ip(),
-            upstream.server_name()
-        );
-    }
-    out_line!(
-        "Protection: {} ({}, updated daily)",
-        config.protection().name(),
-        config.protection().lists()
-    );
-    out_line!(
-        "Blocked answers cached by devices for: {:?}",
-        config.block_ttl()
-    );
-    out_line!(
-        "Query journal: {}, kept {} days, journal = {}",
-        config.journal_dir().display(),
-        config.journal_retention_days(),
-        config.journal().name()
-    );
-    match journal::older_detail(config.journal_dir(), config.journal()) {
-        OlderDetail::None => {}
-        OlderDetail::NotApplied(running) => out_line!(
-            "  The running service still keeps {}; journal = {} applies once it restarts: \
-             sudo phylode install",
-            running.name(),
-            config.journal().name()
-        ),
-        OlderDetail::Until(day) => out_line!(
-            "  Lookups up to {day} keep more than {} does. They are deleted after {}, and weekly \
-             summaries saved by then after 12 weeks; to delete both now: sudo phylode forget",
-            config.journal().name(),
-            days_after(&day, config.journal_retention_days())
-        ),
-    }
-    out_line!(
-        "Blocklists: {}",
-        plural(config.blocklists().len(), "file", "files")
-    );
-    for path in config.blocklists() {
-        out_line!(
-            "  · {}{}{}{}",
-            path.display(),
-            exists_mark(path),
-            age_mark(path),
-            unusable_mark(path)
-        );
-        if let Some(entries) = held_entries(path) {
-            out_line!(
-                "    Warning: the last update had only {}, under half of this list, so it was set \
-                 aside and this list is still in use. If the list really did shrink, use the \
-                 update with: sudo mv {} {}",
-                plural(entries, "entry", "entries"),
-                held_path(path).display(),
-                path.display()
-            );
-        }
-    }
-    // Load them the way the service does, so the number matches what the service sees.
-    let lists = Lists::new(&config);
-    let blocklist = lists.blocklist();
-    let load = lists.load_blocklist();
-    for restored in &load.restored {
-        out_line!(
-            "  Warning: {restored}. The service keeps any list it loaded before; if it \
-             restarted now it would use that backup"
-        );
-    }
-    match load.outcome {
-        Ok(_) => out_line!(
-            "  {} will be blocked in total",
-            plural(blocklist.loaded_len().unwrap_or(0), "domain", "domains")
-        ),
-        Err(error) => match blocklist.loaded_len() {
-            Some(loaded) => out_line!(
-                "  Warning: {error}. The service keeps any list it loaded before; if it \
-                 restarted now it would start with only the lists that read ({})",
-                plural(loaded, "domain", "domains")
-            ),
-            None => out_line!(
-                "  Warning: {error}. The service keeps any list it loaded before, but would \
-                 start with none if it restarted now"
-            ),
-        },
-    }
-    match config.user_blocklist() {
-        Some(path) => out_line!(
-            "Your own blocklist: {}{}{}",
-            path.display(),
-            exists_mark(path),
-            unusable_mark(path)
-        ),
-        None => out_line!("Your own blocklist: no user_blocklist set in the configuration"),
-    }
-    match config.allowlist().zip(lists.load_allowlist()) {
-        Some((path, Ok(entries))) => out_line!(
-            "Your own allowlist: {} ({})",
-            path.display(),
-            plural(entries, "entry", "entries")
-        ),
-        Some((_, Err(error))) => out_line!("Your own allowlist: not loaded ({error})"),
-        None => out_line!("Your own allowlist: no allowlist set in the configuration"),
-    }
-    out_line!(
-        "Always allowed (hardcoded, not configurable): {}",
-        Allowlist::hard_rules().join(", ")
-    );
-    match config.internal_domains() {
-        [] => out_line!("Rebinding defense: on, with no exempt domains"),
-        domains => out_line!(
-            "Rebinding defense: on; these domains are exempt (may point inward): {}",
-            domains.join(", ")
-        ),
-    }
-    if !config.nat64_prefixes().is_empty() {
-        let prefixes: Vec<String> = config
-            .nat64_prefixes()
-            .iter()
-            .map(ToString::to_string)
-            .collect();
-        out_line!(
-            "NAT64 prefixes the rebinding defense also reads: 64:ff9b::/96, {}",
-            prefixes.join(", ")
-        );
-    }
+    out!("{}", status::status(config_path, &config));
     ExitCode::SUCCESS
-}
-
-/// This program's version and, when `install` recorded one, the installed copy's version and
-/// where it came from.
-fn version_line(installed: Option<state::Installed>) -> String {
-    let own = env!("CARGO_PKG_VERSION");
-    match installed {
-        None => format!("Version: {own}"),
-        Some(installed) if installed.version().to_string() == own => {
-            format!("Version: {own}, {}", installed.source().label())
-        }
-        Some(installed) => format!(
-            "Version: {own} (the installed copy is {}, {})",
-            installed.version(),
-            installed.source().label()
-        ),
-    }
 }
 
 /// Now, as the journal writes times, for the upgrade helper's log.
 fn journal_now() -> String {
-    journal::Civil::from_unix(journal::unix_now(), &local_zone()).timestamp_string()
+    journal::Civil::from_unix(journal::unix_now(), &LocalZone::system_or_utc()).timestamp_string()
 }
 
 fn weekly_report(config_path: &Path, days: u32) -> ExitCode {
@@ -491,7 +313,11 @@ fn weekly_report(config_path: &Path, days: u32) -> ExitCode {
     if days > kept {
         out_line!("The journal keeps {kept} days, so this covers the last {kept}.\n");
     }
-    let dates = report::recent_days(journal::unix_now(), &local_zone(), days.min(kept.max(1)));
+    let dates = report::recent_days(
+        journal::unix_now(),
+        &LocalZone::system_or_utc(),
+        days.min(kept.max(1)),
+    );
     let summary =
         report::Summary::gather(config.journal_dir(), &dates).with_upgrades(&state::history_text());
     out_line!("{}", summary.render());
@@ -503,131 +329,6 @@ fn weekly_report(config_path: &Path, days: u32) -> ExitCode {
         );
     }
     ExitCode::SUCCESS
-}
-
-/// The date `days` after `day` (both `YYYY-MM-DD`): the last day a journal file for `day` is
-/// kept when the retention is `days`.
-fn days_after(day: &str, days: u32) -> String {
-    day.parse::<jiff::civil::Date>()
-        .ok()
-        .and_then(|date| {
-            date.checked_add(jiff::Span::new().days(i64::from(days)))
-                .ok()
-        })
-        .map_or_else(
-            || format!("{days} days after {day}"),
-            |date| date.to_string(),
-        )
-}
-
-fn exists_mark(path: &Path) -> &'static str {
-    if path.exists() {
-        ""
-    } else {
-        " (not created yet)"
-    }
-}
-
-/// Entries in a list file that can never match, which loading drops without a word.
-fn unusable_mark(path: &Path) -> String {
-    match std::fs::read_to_string(path)
-        .map(|text| phylode::policy::blocklist::unusable_entries(&text))
-    {
-        Ok(0) | Err(_) => String::new(),
-        Ok(count) => format!(
-            " (warning: {} can never match — wildcards, adblock rules and Unicode not written as \
-             xn-- are not supported)",
-            plural(count, "entry", "entries")
-        ),
-    }
-}
-
-/// How long since a list file was updated. The updater runs daily, so more than 3 days
-/// means it is broken and that has to be visible.
-fn age_mark(path: &Path) -> String {
-    match age_in_days(path) {
-        None => String::new(),
-        Some(0) => " (updated today)".to_string(),
-        Some(1) => " (updated 1 day ago)".to_string(),
-        Some(days @ 2..=3) => format!(" (updated {days} days ago)"),
-        Some(days) => {
-            format!(" (warning: not updated for {days} days; the daily schedule may be broken)")
-        }
-    }
-}
-
-/// Whole days since a file was last modified; `None` when it does not exist.
-fn age_in_days(path: &Path) -> Option<u64> {
-    let age = std::fs::metadata(path)
-        .and_then(|meta| meta.modified())
-        .ok()?
-        .elapsed()
-        .ok()?;
-    Some(age.as_secs() / 86_400)
-}
-
-/// `phylode feedback`: gathers what `diagnostics::render` prints. Every read is allowed to
-/// fail — a broken installation is exactly when this gets run — and a failure becomes a line,
-/// not an exit.
-fn feedback(config_path: &Path) -> ExitCode {
-    let config = Config::load(config_path);
-    let macos = std::process::Command::new("/usr/bin/sw_vers")
-        .arg("-productVersion")
-        .output()
-        .ok()
-        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
-        .unwrap_or_else(|| "unknown".to_string());
-
-    let mut facts = diagnostics::Facts {
-        version: env!("CARGO_PKG_VERSION"),
-        macos: &macos,
-        arch: std::env::consts::ARCH,
-        config: config.as_ref(),
-        answering: false,
-        blocklist_domains: None,
-        blocklist_ages: Vec::new(),
-        allowlist_entries: None,
-        user_blocklist_entries: None,
-        events: Vec::new(),
-        log: std::fs::read_to_string(paths::SERVICE_LOG)
-            .map(|text| journal::printable(&text))
-            .map_err(|error| format!("could not read {}: {error}", paths::SERVICE_LOG)),
-    };
-
-    if let Ok(config) = config.as_ref() {
-        facts.answering = install::answers_within(config, Duration::ZERO);
-        facts.blocklist_domains = Lists::new(config).load_blocklist().outcome.ok();
-        facts.blocklist_ages = config.blocklists().iter().map(|p| age_in_days(p)).collect();
-        let count = |path: Option<&Path>| path.map_or(Some(0), |p| cli::entry_count(p).ok());
-        facts.allowlist_entries = count(config.allowlist());
-        facts.user_blocklist_entries = count(config.user_blocklist());
-
-        for day in report::recent_days(journal::unix_now(), &local_zone(), 7) {
-            let Ok(text) =
-                std::fs::read_to_string(journal::events_file(config.journal_dir(), &day))
-            else {
-                continue;
-            };
-            let text = journal::printable(&text);
-            facts
-                .events
-                .extend(text.lines().filter_map(journal::LoggedEvent::parse));
-        }
-    }
-
-    out!("{}", diagnostics::render(&facts));
-    ExitCode::SUCCESS
-}
-
-/// The Mac's time zone, which journal dates and the weekly summary are expressed in. Falls
-/// back to UTC, with a warning, when the system zone cannot be read.
-fn local_zone() -> LocalZone {
-    LocalZone::system().unwrap_or_else(|error| {
-        log_line!(
-            "Warning: could not read this Mac's time zone, so journal dates are in UTC: {error}"
-        );
-        LocalZone::utc()
-    })
 }
 
 fn load_config(path: &Path) -> Option<Config> {
@@ -699,20 +400,5 @@ mod tests {
         assert!(matches!(parse(&["feedback"]), Ok(Command::Feedback { .. })));
         assert!(parse(&["diagnostics"]).is_err());
         assert!(parse(&["--config", "/tmp/x.conf"]).is_ok_and(|c| matches!(c, Command::Help)));
-    }
-
-    #[test]
-    fn the_version_line_names_where_the_installed_copy_came_from() {
-        let own = upgrade::Version::current().unwrap();
-        let older = upgrade::Version::parse("0.0.1").unwrap();
-        assert_eq!(version_line(None), format!("Version: {own}"));
-        assert_eq!(
-            version_line(Some(state::Installed::new(own, state::Source::Homebrew))),
-            format!("Version: {own}, installed from Homebrew")
-        );
-        assert_eq!(
-            version_line(Some(state::Installed::new(older, state::Source::Built))),
-            format!("Version: {own} (the installed copy is 0.0.1, built from source)")
-        );
     }
 }

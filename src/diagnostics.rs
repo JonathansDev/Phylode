@@ -11,40 +11,99 @@
 
 use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr};
+use std::path::Path;
+use std::time::Duration;
 
 use crate::config::{Config, ConfigError, UpstreamProtocol};
-use crate::journal::LoggedEvent;
+use crate::journal::{self, LocalZone, LoggedEvent};
+use crate::paths::SERVICE_LOG;
+use crate::policy::Lists;
+use crate::status::age_in_days;
+use crate::{cli, install, report};
 
 /// How many of the most recent service events are listed, by time and kind only.
 const RECENT_EVENTS: usize = 15;
 /// How many lines of the service log are included, after redaction.
 const LOG_LINES: usize = 20;
 
-/// Everything read from this Mac. Gathering is the caller's job so that rendering, and the
-/// redaction in it, can be tested without a real installation.
-pub struct Facts<'a> {
-    pub version: &'a str,
-    pub macos: &'a str,
-    pub arch: &'a str,
+/// Everything read from this Mac, kept apart from [`render`] so that the redaction in it can
+/// be tested without a real installation.
+struct Facts<'a> {
+    version: &'a str,
+    macos: String,
+    arch: &'a str,
     /// The configuration, or why it could not be read. The list and event lines are only
     /// printed when it could.
-    pub config: Result<&'a Config, &'a ConfigError>,
+    config: Result<&'a Config, &'a ConfigError>,
     /// Whether the service answered a health-check query just now.
-    pub answering: bool,
+    answering: bool,
     /// Domains loaded from the blocklists, or `None` if they could not be loaded.
-    pub blocklist_domains: Option<usize>,
+    blocklist_domains: Option<usize>,
     /// Age in whole days of each blocklist file, `None` for a missing file.
-    pub blocklist_ages: Vec<Option<u64>>,
-    pub allowlist_entries: Option<usize>,
-    pub user_blocklist_entries: Option<usize>,
+    blocklist_ages: Vec<Option<u64>>,
+    allowlist_entries: Option<usize>,
+    user_blocklist_entries: Option<usize>,
     /// Service events from the last week, oldest first. Only their time and kind are printed:
     /// the detail can name a device or a domain.
-    pub events: Vec<LoggedEvent>,
+    events: Vec<LoggedEvent>,
     /// The end of the service log, or why it could not be read.
-    pub log: Result<String, String>,
+    log: Result<String, String>,
 }
 
-pub fn render(facts: &Facts) -> String {
+/// The text `phylode feedback` prints for the configuration at `config_path`.
+pub fn feedback(config_path: &Path) -> String {
+    let config = Config::load(config_path);
+    render(&gather(config.as_ref()))
+}
+
+/// Every read is allowed to fail — a broken installation is exactly when this gets run — and a
+/// failure becomes a line, not an exit.
+fn gather<'a>(config: Result<&'a Config, &'a ConfigError>) -> Facts<'a> {
+    let macos = std::process::Command::new("/usr/bin/sw_vers")
+        .arg("-productVersion")
+        .output()
+        .map_or_else(
+            |_| "unknown".to_string(),
+            |output| String::from_utf8_lossy(&output.stdout).trim().to_string(),
+        );
+    let mut facts = Facts {
+        version: env!("CARGO_PKG_VERSION"),
+        macos,
+        arch: std::env::consts::ARCH,
+        config,
+        answering: false,
+        blocklist_domains: None,
+        blocklist_ages: Vec::new(),
+        allowlist_entries: None,
+        user_blocklist_entries: None,
+        events: Vec::new(),
+        log: std::fs::read_to_string(SERVICE_LOG)
+            .map(|text| journal::printable(&text))
+            .map_err(|error| format!("could not read {SERVICE_LOG}: {error}")),
+    };
+    let Ok(config) = config else {
+        return facts;
+    };
+
+    let entries = |list: Option<&Path>| list.map_or(Some(0), |path| cli::entry_count(path).ok());
+    facts.answering = install::answers_within(config, Duration::ZERO);
+    facts.blocklist_domains = Lists::new(config).load_blocklist().outcome.ok();
+    facts.blocklist_ages = config.blocklists().iter().map(|p| age_in_days(p)).collect();
+    facts.allowlist_entries = entries(config.allowlist());
+    facts.user_blocklist_entries = entries(config.user_blocklist());
+    for day in report::recent_days(journal::unix_now(), &LocalZone::system_or_utc(), 7) {
+        if let Ok(text) = std::fs::read_to_string(journal::events_file(config.journal_dir(), &day))
+        {
+            let text = journal::printable(&text);
+            facts
+                .events
+                .extend(text.lines().filter_map(LoggedEvent::parse));
+        }
+    }
+    facts
+}
+
+fn render(facts: &Facts) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "Phylode {}", facts.version);
     let _ = writeln!(out, "macOS {} ({})", facts.macos, facts.arch);
@@ -337,7 +396,7 @@ mod tests {
     fn facts_without_config() -> Facts<'static> {
         Facts {
             version: "0.1.0",
-            macos: "26.1",
+            macos: "26.1".to_string(),
             arch: "aarch64",
             config: Err(&ConfigError::NoListen),
             answering: false,
@@ -373,7 +432,7 @@ mod tests {
         .unwrap();
         let facts = Facts {
             version: "0.1.0",
-            macos: "26.1",
+            macos: "26.1".to_string(),
             arch: "aarch64",
             config: Ok(&config),
             answering: true,
