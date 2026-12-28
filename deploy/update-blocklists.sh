@@ -54,7 +54,7 @@ MIRRORS=(
 # Fewer entries than this means a corrupt download. Every tier and the feed normally exceed 150,000.
 MIN_ENTRIES=10000
 # More than this, or a file larger than MAX_BYTES, means a damaged or hostile download: the two
-# lists hold about a million entries and under 20 MB each. MAX_BYTES must equal
+# lists hold about half a million entries and under 20 MB each. MAX_BYTES must equal
 # MAX_LIST_BYTES in src/policy/blocklist.rs (a test compares them).
 MAX_ENTRIES=5000000
 MAX_BYTES=67108864

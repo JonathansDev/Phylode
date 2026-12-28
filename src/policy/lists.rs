@@ -113,7 +113,7 @@ impl Lists {
     /// calling thread.
     ///
     /// What breaks if you change it: the two lists are fingerprinted separately because
-    /// `phylode allow` only touches the small allowlist; reloading the million-entry blocklist
+    /// `phylode allow` only touches the small allowlist; reloading the whole blocklist
     /// for it would cost seconds of CPU and a second copy of the list in memory each time.
     pub fn refresh(&self, mut tell: impl FnMut(News)) {
         let files = &self.files;
