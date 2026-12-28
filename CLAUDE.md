@@ -141,10 +141,10 @@ like a product's release history, not a work log.
   - `Chore:` everything else that does not change behaviour: CI workflows, dependencies,
     tooling
 - **One trailer, nothing else:** when an AI wrote the change with you, end with
-  `Co-Authored-By: Claude <model name> <noreply@anthropic.com>` (for example
-  `Claude Opus 5.5`). Never add session links (`Claude-Session:`, `claude.ai/code/…`),
-  "Generated with" lines or any other trailer a tool offers — the history is public and
-  cannot be cleaned without recreating the repository.
+  `Co-Authored-By: Claude <model name> <noreply@anthropic.com>`. Never add
+  session links (`Claude-Session:`, `claude.ai/code/…`), "Generated with" lines or any other
+  trailer a tool offers — the history is public and cannot be cleaned without recreating the
+  repository.
 - **Body** (wrapped at 72) reads like release notes, in two parts:
   1. One sentence on what changes for the person using Phylode. A fix that closes a security
      or safety gap starts it with `Impact:` and says what could happen before ("Impact: A
