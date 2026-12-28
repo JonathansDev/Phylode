@@ -73,19 +73,36 @@ pub fn is_probe(name: &str, client: IpAddr, own: &[IpAddr]) -> bool {
 
 /// Starts the background self health check. `target` is the gatekeeper's own listening
 /// address.
-pub fn spawn(target: SocketAddr, journal: Journal) {
-    tokio::spawn(async move { run(target, journal).await });
+pub fn spawn(target: SocketAddr, journal: Journal) -> std::io::Result<()> {
+    watch_apart(target, PROBE_INTERVAL, PROBE_TIMEOUT, move |reason| {
+        restart(&journal, &reason)
+    })
 }
 
-async fn run(target: SocketAddr, journal: Journal) {
-    let reason = watch(target, PROBE_INTERVAL, PROBE_TIMEOUT).await;
-    restart(&journal, &reason);
+/// Runs [`watch`] on a thread and runtime of its own, and hands its reason to `unresponsive`.
+///
+/// What breaks if you change it: the threads that answer devices cannot be asked to notice
+/// that they are stuck. Once each of them waits on a lock that is never released, nothing else
+/// on their runtime runs, timers included, and the service stays up answering nobody.
+fn watch_apart(
+    target: SocketAddr,
+    interval: Duration,
+    timeout: Duration,
+    unresponsive: impl FnOnce(String) + Send + 'static,
+) -> std::io::Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    std::thread::Builder::new()
+        .name("phylode-health".to_string())
+        .spawn(move || unresponsive(runtime.block_on(watch(target, interval, timeout))))
+        .map(|_| ())
 }
 
 /// Probes until consecutive failures reach the threshold; returns the last failure's reason.
 ///
 /// The timing is passed in rather than read from the constants so the tests can finish — at
-/// production timing one round takes over 20 seconds. The only production caller is [`run`],
+/// production timing one round takes over 20 seconds. The only production caller is [`spawn`],
 /// which passes [`PROBE_INTERVAL`] and [`PROBE_TIMEOUT`].
 ///
 /// Being separate from [`restart`] is likewise for testability: this function returns, and
@@ -192,6 +209,41 @@ mod tests {
 
     // "The consecutive-failure threshold is at least 2" is enforced at compile time by the
     // `const _` block at the top of this file, so it is not re-tested here.
+
+    /// Should change: the hang is noticed while every thread that answers devices is stuck.
+    /// Should not change: the reason handed on is the last probe's.
+    #[test]
+    fn a_hang_is_noticed_when_every_answering_thread_is_stuck() {
+        const THREADS: usize = 2;
+        let answering = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(THREADS)
+            .enable_all()
+            .build()
+            .unwrap();
+        // Bound and never read, as the service's own socket is while it hangs.
+        let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let target = silent.local_addr().unwrap();
+        let (noticed, reason) = std::sync::mpsc::channel();
+        let (interval, timeout) = fast_timing();
+
+        let seized = std::sync::Arc::new(std::sync::Mutex::new(()));
+        let held = seized.lock().unwrap();
+        answering.block_on(async {
+            for _ in 0..THREADS {
+                let seized = std::sync::Arc::clone(&seized);
+                tokio::spawn(async move { drop(seized.lock()) });
+            }
+            std::thread::sleep(interval);
+            watch_apart(target, interval, timeout, move |reason| {
+                let _ = noticed.send(reason);
+            })
+            .unwrap();
+        });
+        let reason = reason.recv_timeout(test_patience());
+
+        drop(held);
+        assert!(reason.is_ok(), "nothing noticed the hang");
+    }
 
     #[tokio::test]
     async fn the_reason_for_a_restart_is_written_to_the_event_journal() {

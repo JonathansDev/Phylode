@@ -166,10 +166,13 @@ async fn run(config: Config) -> Result<(), String> {
     // be read before the listener is handed over. launchd's KeepAlive only checks whether
     // the process exists; it does nothing when the process is stuck but still alive.
     match listener.probe_target() {
-        Some(target) => {
-            log_line!("Self health check running; test queries go to {target}");
-            health::spawn(target, journal.clone());
-        }
+        Some(target) => match health::spawn(target, journal.clone()) {
+            Ok(()) => log_line!("Self health check running; test queries go to {target}"),
+            Err(error) => log_line!(
+                "Warning: could not start the self health check: {error} — \
+                     a hang that does not exit will go unnoticed"
+            ),
+        },
         None => log_line!(
             "Warning: no UDP listener, so this run has no self health check — \
              a hang that does not exit will go unnoticed"
