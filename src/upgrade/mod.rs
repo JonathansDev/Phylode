@@ -24,6 +24,7 @@ use std::process::{Command, Stdio};
 use thiserror::Error;
 
 use crate::build::CHECKSUM_URL_PREFIX;
+use crate::paths::{HISTORY_PATH, INCOMING_PATH, LOCK_PATH, TRIED_PATH};
 use crate::replace::{Owner, replace_file};
 
 pub mod state;
@@ -153,7 +154,7 @@ impl fmt::Display for Step {
 }
 
 /// One run of the helper. Never runs anything from Homebrew's folder: what it runs is the
-/// copy in [`state::INCOMING_PATH`], and only once that copy matches its checksum.
+/// copy in [`INCOMING_PATH`], and only once that copy matches its checksum.
 pub fn run() -> Result<Step, UpgradeError> {
     if !crate::install::running_as_root() {
         return Err(UpgradeError::NotRoot);
@@ -165,12 +166,12 @@ pub fn run() -> Result<Step, UpgradeError> {
         .create(true)
         .truncate(false)
         .mode(0o600)
-        .open(state::LOCK_PATH)
-        .map_err(|source| io_error(state::LOCK_PATH, source))?;
+        .open(LOCK_PATH)
+        .map_err(|source| io_error(LOCK_PATH, source))?;
     match lock.try_lock() {
         Ok(()) => {}
         Err(fs::TryLockError::WouldBlock) => return Ok(Step::Busy),
-        Err(fs::TryLockError::Error(source)) => return Err(io_error(state::LOCK_PATH, source)),
+        Err(fs::TryLockError::Error(source)) => return Err(io_error(LOCK_PATH, source)),
     }
 
     if state::Installed::read().map(|i| i.source()) != Some(Source::Homebrew) {
@@ -189,7 +190,7 @@ pub fn run() -> Result<Step, UpgradeError> {
         return Ok(Step::TriedToday(offered));
     }
 
-    let incoming = Path::new(state::INCOMING_PATH);
+    let incoming = Path::new(INCOMING_PATH);
     match copy_program(&cellar_program(offered), incoming) {
         Ok(()) => {}
         Err(CopyError::Missing) => return Ok(Step::NotReady(offered)),
@@ -204,7 +205,7 @@ pub fn run() -> Result<Step, UpgradeError> {
         record(Change::Waiting { version: offered });
         return Ok(Step::Waiting(offered));
     };
-    let actual = sha256_file(incoming).map_err(|source| io_error(state::INCOMING_PATH, source))?;
+    let actual = sha256_file(incoming).map_err(|source| io_error(INCOMING_PATH, source))?;
     if actual != expected {
         let _ = fs::remove_file(incoming);
         refuse(offered, Refusal::Checksum);
@@ -213,7 +214,7 @@ pub fn run() -> Result<Step, UpgradeError> {
 
     if let Err(source) = state::mark_tried(offered) {
         let _ = fs::remove_file(incoming);
-        return Err(io_error(state::TRIED_PATH, source));
+        return Err(io_error(TRIED_PATH, source));
     }
     // Its own process group: if the install reloads this helper's launchd job, launchd stops
     // this process, and the install must carry on to the end.
@@ -354,7 +355,7 @@ fn refuse(version: Version, refusal: Refusal) {
 /// A history that cannot be written is said in the helper's log, and the work goes on.
 fn record(change: Change) {
     if let Err(error) = state::record(change) {
-        crate::log_line!("Warning: could not write {}: {error}", state::HISTORY_PATH);
+        crate::log_line!("Warning: could not write {}: {error}", HISTORY_PATH);
     }
 }
 

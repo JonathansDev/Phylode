@@ -14,7 +14,7 @@ use phylode::config::Config;
 use phylode::journal::{self, LocalZone, OlderDetail};
 use phylode::policy::{Allowlist, Lists, held_entries, held_path};
 use phylode::upgrade::{self, state};
-use phylode::{build, cli, diagnostics, install, report};
+use phylode::{build, cli, diagnostics, install, paths, report};
 use phylode::{log_line, out, out_line, plural};
 
 mod service;
@@ -91,7 +91,7 @@ enum Command {
 impl Command {
     fn parse(args: &[String]) -> Result<Self, String> {
         let mut rest: Vec<&str> = args.iter().map(String::as_str).collect();
-        let mut config_path = PathBuf::from(install::CONFIG_PATH);
+        let mut config_path = PathBuf::from(paths::CONFIG_PATH);
 
         // --config may appear anywhere, so pull it out before looking at the subcommand.
         if let Some(index) = rest.iter().position(|a| *a == "--config") {
@@ -589,9 +589,9 @@ fn feedback(config_path: &Path) -> ExitCode {
         allowlist_entries: None,
         user_blocklist_entries: None,
         events: Vec::new(),
-        log: std::fs::read_to_string(install::SERVICE_LOG)
+        log: std::fs::read_to_string(paths::SERVICE_LOG)
             .map(|text| journal::printable(&text))
-            .map_err(|error| format!("could not read {}: {error}", install::SERVICE_LOG)),
+            .map_err(|error| format!("could not read {}: {error}", paths::SERVICE_LOG)),
     };
 
     if let Ok(config) = config.as_ref() {

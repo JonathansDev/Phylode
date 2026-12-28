@@ -8,10 +8,10 @@ use std::path::Path;
 
 use super::port::ensure_phylode_holds_port;
 use super::{
-    ANSWER_WAIT, CONFIG_PATH, InstallError, answers_within, remove_if_present, require_root, run,
-    write_file,
+    ANSWER_WAIT, InstallError, answers_within, remove_if_present, require_root, run, write_file,
 };
 use crate::config::Config;
+use crate::paths::{CONFIG_PATH, DNS_BEFORE_ON_PATH};
 use crate::replace::Owner;
 
 const NETWORKSETUP: &str = "/usr/sbin/networksetup";
@@ -177,10 +177,6 @@ pub fn this_mac_uses_it() -> bool {
         })
     })
 }
-
-/// Where `on` keeps each network service's DNS servers from before, one `service<TAB>servers`
-/// line each, `empty` meaning automatic.
-const DNS_BEFORE_ON_PATH: &str = "/usr/local/etc/phylode/dns-before-on.tsv";
 
 /// The servers `networksetup -getdnsservers` listed, space-separated, or `empty` for none
 /// (it prints a sentence rather than an empty list).

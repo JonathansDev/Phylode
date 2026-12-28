@@ -192,7 +192,7 @@ impl Summary {
         }
     }
 
-    /// Adds the records of the upgrade history (the text of [`state::HISTORY_PATH`]) that fall
+    /// Adds the records of the upgrade history (the text of [`crate::paths::HISTORY_PATH`]) that fall
     /// on the summary's days. They are listed under Phylode's own health.
     #[must_use]
     pub fn with_upgrades(mut self, history: &str) -> Self {

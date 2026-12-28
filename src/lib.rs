@@ -65,6 +65,7 @@ pub mod gatekeeper;
 pub mod health;
 pub mod install;
 pub mod journal;
+pub mod paths;
 pub mod policy;
 mod replace;
 pub mod report;

@@ -201,7 +201,7 @@ fn the_updater_knows_every_protection_level_and_the_default_config_sets_one() {
 fn the_list_update_reads_the_configuration_the_installer_writes() {
     // Without the configuration path the updater reads its built-in default, which is only
     // right while the two agree.
-    let path = phylode::install::CONFIG_PATH;
+    let path = phylode::paths::CONFIG_PATH;
     assert!(
         deploy_file("com.Phylode.blocklist-update.plist")
             .contains(&format!("<string>{path}</string>")),
