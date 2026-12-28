@@ -4,20 +4,68 @@
 //! This layer is kept separate from resolution. What breaks if you change it: policy decisions must not leak into the resolution path,
 //! or a change to resolution silently changes what gets blocked.
 
+use std::path::Path;
+use std::sync::{Arc, RwLock};
+
 pub mod allowlist;
 pub mod attached;
 pub mod blocklist;
 pub mod clients;
+pub mod lists;
 pub mod local_zone;
 pub mod ratelimit;
 pub mod rebinding;
 
-pub use allowlist::{Allowlist, AllowlistError};
+pub use allowlist::Allowlist;
 pub use attached::AttachedNetworks;
-pub use blocklist::{Blocklist, BlocklistError, Verdict, held_entries, held_path};
+pub use blocklist::{Blocklist, Verdict, held_entries, held_path};
 pub use clients::ServedNetworks;
+pub use lists::Lists;
 pub use ratelimit::{Admit, RateLimit};
 pub use rebinding::{RebindGuard, Rebinding};
+
+/// A value every query reads and a reload swaps whole. Cloning is cheap; clones share it.
+///
+/// What breaks if you change it: every query takes this lock, so [`Shared::get`] clones the
+/// inner `Arc` and releases at once. Handing out the guard instead would let a slow reader
+/// hold up a reload and then every query behind it, and returning the value itself would copy
+/// a million entries per query.
+#[derive(Debug, Default)]
+struct Shared<T>(Arc<RwLock<Arc<T>>>);
+
+impl<T> Clone for Shared<T> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<T> Shared<T> {
+    fn get(&self) -> Arc<T> {
+        match self.0.read() {
+            Ok(guard) => Arc::clone(&guard),
+            // A poisoned lock means a writer panicked. The value is only ever swapped whole,
+            // so the one there is still good.
+            Err(poisoned) => Arc::clone(&poisoned.into_inner()),
+        }
+    }
+
+    fn replace(&self, value: T) {
+        let value = Arc::new(value);
+        match self.0.write() {
+            Ok(mut guard) => *guard = value,
+            Err(poisoned) => *poisoned.into_inner() = value,
+        }
+    }
+}
+
+/// The text of a list file the user keeps with `phylode allow` or `phylode block`. A missing
+/// file reads as empty: that is the normal state before the command has ever been used.
+pub(crate) fn read_own_list(path: &Path) -> std::io::Result<String> {
+    match std::fs::read_to_string(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        read => read,
+    }
+}
 
 /// Whether a lowercase entry can match a query name: at least two labels, each 1–63
 /// characters of ASCII letters, digits, `-` or `_`, 253 at most in all. The blocklist, the

@@ -160,14 +160,9 @@ pub fn entry_count(path: &Path) -> Result<usize, CliError> {
     read_entries(path).map(|entries| entries.len())
 }
 
-/// Reads the domains out of a file. A missing file counts as an empty list — that is the
-/// normal state before the command has ever been used.
+/// Reads the domains out of a file; a missing one holds none.
 fn read_entries(path: &Path) -> Result<BTreeSet<String>, CliError> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(source) => return Err(io_error(path, source)),
-    };
+    let text = crate::policy::read_own_list(path).map_err(|source| io_error(path, source))?;
     // The service's own reading, so an entry it obeys is one these commands can find.
     Ok(crate::policy::list_domains(&text).collect())
 }

@@ -3,9 +3,10 @@
 use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
 
 use thiserror::Error;
+
+use super::Shared;
 
 #[derive(Debug, Error)]
 pub enum BlocklistError {
@@ -167,12 +168,9 @@ impl DomainSet {
 
 /// The shared holder of the list. `None` means nothing has loaded successfully yet, and
 /// every lookup returns `Unavailable`.
-///
-/// What breaks if you change it: on the hot path, take the read lock, clone the `Arc` and
-/// release immediately — never await while holding the lock.
 #[derive(Clone, Debug, Default)]
 pub struct Blocklist {
-    inner: Arc<RwLock<Option<Arc<DomainSet>>>>,
+    inner: Shared<Option<DomainSet>>,
 }
 
 impl Blocklist {
@@ -181,7 +179,8 @@ impl Blocklist {
     }
 
     pub fn lookup(&self, name: &str) -> Verdict {
-        let Some(set) = self.snapshot() else {
+        let loaded = self.inner.get();
+        let Some(set) = loaded.as_ref() else {
             return Verdict::Unavailable;
         };
         if set.contains(name) {
@@ -193,16 +192,7 @@ impl Blocklist {
 
     /// How many domains are currently loaded; `None` before anything has loaded.
     pub fn loaded_len(&self) -> Option<usize> {
-        self.snapshot().map(|set| set.len())
-    }
-
-    fn snapshot(&self) -> Option<Arc<DomainSet>> {
-        match self.inner.read() {
-            Ok(guard) => guard.clone(),
-            // A poisoned lock means a writer panicked. Treat it as having no list and allow
-            // the query rather than failing it too.
-            Err(poisoned) => poisoned.into_inner().clone(),
-        }
+        self.inner.get().as_ref().as_ref().map(DomainSet::len)
     }
 
     /// Reads every source file and swaps the whole set in at once.
@@ -226,7 +216,7 @@ impl Blocklist {
                 restored,
             };
         }
-        let starting = self.snapshot().is_none();
+        let starting = self.loaded_len().is_none();
         let mut domains = HashSet::new();
         let mut failure = None;
 
@@ -289,11 +279,7 @@ impl Blocklist {
 
     fn install(&self, domains: HashSet<String>) -> usize {
         let len = domains.len();
-        let set = Arc::new(DomainSet { domains });
-        match self.inner.write() {
-            Ok(mut guard) => *guard = Some(set),
-            Err(poisoned) => *poisoned.into_inner() = Some(set),
-        }
+        self.inner.replace(Some(DomainSet { domains }));
         len
     }
 }
