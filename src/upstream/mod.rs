@@ -53,8 +53,6 @@ pub enum Outcome {
     Busy,
 }
 
-/// The upstream pool. The order is fixed, except that servers failing repeatedly move to the
-/// back.
 /// What the rotation needs from one upstream: ask a question, get an answer or an error.
 /// [`Exchange`] is the real one; tests stand in their own to script outages.
 pub trait Transport: Send + Sync {
@@ -67,6 +65,8 @@ impl Transport for Exchange {
     }
 }
 
+/// The upstream pool. The order is fixed, except that servers failing repeatedly move to the
+/// back.
 #[derive(Debug)]
 pub struct Conductor<T = Exchange> {
     members: Vec<Member<T>>,

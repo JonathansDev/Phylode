@@ -22,7 +22,7 @@ use crate::config::JournalDetail;
 use super::{
     Civil, EVENTS_PREFIX, Entry, Event, EventKind, LocalZone, events_file,
     line::{format_event, format_line},
-    queries_file, unix_seconds,
+    queries_day, queries_file, unix_seconds,
 };
 
 /// Directory permissions: the owner (the service account) reads and writes, the group reads,
@@ -453,8 +453,9 @@ fn cutoff_date(now_unix: i64, retention_days: u32, zone: &LocalZone) -> String {
 
 /// File names are dates, so comparing strings compares dates without parsing them again.
 ///
-/// What breaks if you change it: only files ending in `.tsv` are touched; anything else in the
-/// directory is left alone.
+/// What breaks if you change it: only names the journal itself gives its files are touched. A
+/// `journal_dir` may be a folder that already held files, and a looser match, such as every
+/// `.tsv`, deletes those for good.
 fn remove_files_before(directory: &Path, cutoff: &str) {
     let Ok(entries) = std::fs::read_dir(directory) else {
         return;
@@ -462,12 +463,11 @@ fn remove_files_before(directory: &Path, cutoff: &str) {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        let Some(stem) = name.strip_suffix(".tsv") else {
+        // Event files carry an extra prefix, which has to come off before reading the date.
+        let Some(day) = queries_day(name.strip_prefix(EVENTS_PREFIX).unwrap_or(name)) else {
             continue;
         };
-        // Event files carry an extra prefix, which has to come off before comparing dates.
-        let date = stem.strip_prefix(EVENTS_PREFIX).unwrap_or(stem);
-        if date < cutoff {
+        if day < cutoff {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -777,5 +777,25 @@ mod tests {
             "the cutoff day itself stays, and non-journal files must not be touched"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Should change: a file the journal did not write stays, though it ends in `.tsv` and
+    /// sorts before the cutoff, as in a `journal_dir` that already held files.
+    /// Should not change: expired lookup and event files are still deleted.
+    #[test]
+    fn a_file_the_journal_did_not_write_is_never_deleted() {
+        let dir = scratch_dir("cutoff-others");
+        let others = ["2019-budget.tsv", "2026-09.tsv", "events-1.tsv"];
+        for name in ["2026-09-01.tsv", "events-2026-09-01.tsv"]
+            .iter()
+            .chain(&others)
+        {
+            std::fs::write(dir.join(name), "x").unwrap();
+        }
+
+        remove_files_before(&dir, "2026-09-04");
+
+        assert_eq!(file_names(&dir), others);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

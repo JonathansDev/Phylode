@@ -35,7 +35,7 @@ const MAX_JOURNAL_RETENTION_DAYS: u32 = 3650;
 /// Why the configuration file cannot be used.
 ///
 /// What breaks if you change it: messages name the line and the setting, never what is written
-/// there. They reach the service log, and `phylode diagnose` copies that log into reports
+/// there. They reach the service log, and `phylode feedback` copies that log into reports
 /// people post publicly — a host name or address in the file would go with it.
 #[derive(Debug, Error)]
 pub enum ConfigError {
