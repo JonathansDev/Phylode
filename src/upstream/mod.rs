@@ -278,7 +278,7 @@ pub fn spawn_reprobe(conductor: Arc<Conductor>, on_change: impl Fn(bool) + Send 
 mod tests {
     use super::*;
     use crate::config::Config;
-    use crate::dns::{Name, RecordType};
+    use crate::dns::{Name, RecordType, Settled};
 
     type Reply = Result<Checked, ExchangeError>;
 
@@ -298,10 +298,10 @@ mod tests {
 
     fn answered() -> Reply {
         Ok(Checked {
-            answer: Answer::NameNotFound {
+            answer: Answer::Settled(Settled::NameNotFound {
                 ttl: Duration::from_secs(60),
                 proof: crate::dns::Proof::default(),
-            },
+            }),
             signature: Signature::NotFlagged,
         })
     }
@@ -385,7 +385,7 @@ mod tests {
                 assert!(matches!(
                     c.resolve(&lookup()).await,
                     Outcome::Answered {
-                        answer: Answer::NameNotFound { .. },
+                        answer: Answer::Settled(Settled::NameNotFound { .. }),
                         ..
                     }
                 ));

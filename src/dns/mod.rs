@@ -17,8 +17,15 @@ use std::time::Duration;
 
 use hickory_proto::rr::{RData, Record, RecordType as WireRecordType};
 
-/// The longest TTL handed to a device: one day; see [`Records::from_wire`].
-const MAX_ANSWER_TTL: u32 = 24 * 60 * 60;
+/// The longest TTL, in seconds, an answer keeps on a device and in the cache: one day; see
+/// [`Records::from_wire`].
+pub(crate) const MAX_ANSWER_TTL: u32 = 24 * 60 * 60;
+
+/// The longest "does not exist" is remembered, by a device and by the cache: the low end of
+/// RFC 2308's "values of one to three hours have been found to work well".
+/// What breaks if you change it: a newly registered domain stays unreachable on the network
+/// for that long, with no visible reason.
+pub(crate) const MAX_NEGATIVE_TTL: Duration = Duration::from_secs(60 * 60);
 
 pub use exchange::{Checked, Exchange, ExchangeError, Signature};
 pub use launchd::LaunchdError;
@@ -503,22 +510,62 @@ impl Records {
     }
 }
 
-/// What came back from upstream.
+/// What a query's answer settled on: the records, or an upstream explicitly saying there are
+/// none. The one shape it keeps from the upstream through the cache to the device, so a new
+/// kind is handled in all three or does not compile.
 ///
 /// ⚠️ **"This name does not exist" is an answer, not a failure.**
 /// What breaks if you change it: merge negative answers with "unreachable" into one `Err` and
 /// every typo on the network returns "the server is broken", while the healthy upstream that
 /// answered correctly gets a failure recorded — two of those and it is demoted.
 #[derive(Clone, Debug)]
-pub enum Answer {
+pub enum Settled {
     /// Records were returned.
     Records(Records),
-    /// The upstream says this name does not exist (NXDOMAIN). `proof` is what it sent to show
-    /// that, for devices that validate signatures.
+    /// The name does not exist (NXDOMAIN). `ttl` is how long the device should remember that;
+    /// `proof` is the upstream's evidence, for devices that validate signatures, and empty
+    /// when Phylode answered by itself.
     NameNotFound { ttl: Duration, proof: Proof },
-    /// The upstream says the name exists but has no records of this type (RFC 2308 NODATA).
-    /// An IPv4-only domain asked for AAAA lands here, which is very common.
+    /// The name exists but has no records of this type (RFC 2308 NODATA): NOERROR with an SOA
+    /// and no answer records. An IPv4-only domain asked for AAAA lands here, which is very
+    /// common with Apple devices. `ttl` and `proof` as above.
     NoRecordsOfType { ttl: Duration, proof: Proof },
+}
+
+impl Settled {
+    /// A copy whose TTLs have `elapsed` subtracted, never below one second (why: `aged_copy`).
+    pub fn aged(&self, elapsed: Duration) -> Self {
+        let left = |ttl: &Duration| ttl.saturating_sub(elapsed).max(Duration::from_secs(1));
+        match self {
+            Self::Records(records) => Self::Records(records.aged(elapsed)),
+            Self::NameNotFound { ttl, proof } => Self::NameNotFound {
+                ttl: left(ttl),
+                proof: proof.aged(elapsed),
+            },
+            Self::NoRecordsOfType { ttl, proof } => Self::NoRecordsOfType {
+                ttl: left(ttl),
+                proof: proof.aged(elapsed),
+            },
+        }
+    }
+
+    /// Roughly how many bytes of memory the records, or a negative answer's proof, occupy
+    /// (how: `memory_of`).
+    pub fn memory_estimate(&self) -> usize {
+        match self {
+            Self::Records(records) => records.memory_estimate(),
+            Self::NameNotFound { proof, .. } | Self::NoRecordsOfType { proof, .. } => {
+                proof.memory_estimate()
+            }
+        }
+    }
+}
+
+/// What came back from an upstream that answered.
+#[derive(Clone, Debug)]
+pub enum Answer {
+    /// Records, or that there are none.
+    Settled(Settled),
     /// The upstream answered, and answered SERVFAIL (including on the CD retry). **This
     /// upstream is not broken** — usually that domain's own name servers are, and the next
     /// upstream would say the same.
@@ -532,8 +579,8 @@ pub enum Answer {
 /// filtering stops applying on the spot. Adding this variant back dismantles the filtering.
 #[derive(Clone, Debug)]
 pub enum Response {
-    /// An ordinary answer.
-    Answer(Records),
+    /// An ordinary answer, or that there is none.
+    Settled(Settled),
     /// Blocked by a list: returns an address that can never connect (`0.0.0.0` or `::`), and
     /// "no records of this type" for other types. `ttl` decides how long the device remembers
     /// it.
@@ -541,12 +588,6 @@ pub enum Response {
     /// This matches Cloudflare: 1.1.1.1 for Families and Cloudflare Gateway return `0.0.0.0`
     /// by default.
     Blocked { ttl: Duration },
-    /// The name does not exist; `ttl` decides how long the device remembers that. `proof` is
-    /// the upstream's evidence, empty when Phylode answered by itself.
-    NotFound { ttl: Duration, proof: Proof },
-    /// The name exists but has no records of this type. Returns NOERROR with an SOA and no
-    /// answer records; `proof` as for `NotFound`.
-    NoRecords { ttl: Duration, proof: Proof },
     /// A server-side failure (every upstream down and nothing in the cache).
     Failure,
     /// Return nothing at all. Used for a source outside the served networks and for a device

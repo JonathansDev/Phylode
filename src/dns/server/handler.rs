@@ -13,7 +13,7 @@ use hickory_server::net::runtime::Time;
 use hickory_server::server::{Request, RequestHandler, ResponseHandler, ResponseInfo};
 use hickory_server::zone_handler::MessageResponseBuilder;
 
-use crate::dns::{Name, Query, RecordType, Responder, Response, Signatures};
+use crate::dns::{Name, Query, RecordType, Responder, Response, Settled, Signatures};
 
 /// The retry and expire fields, in seconds, of the SOA in a blocked response.
 /// These do not affect how soon a device asks again (the TTL decides that); they only give the
@@ -68,7 +68,7 @@ impl<R: Responder> Handler<R> {
         };
 
         match self.responder.respond(&query, request.src().ip()).await {
-            Response::Answer(records) => Reply::Answer {
+            Response::Settled(Settled::Records(records)) => Reply::Answer {
                 records,
                 asked: wire_type,
             },
@@ -77,7 +77,7 @@ impl<R: Responder> Handler<R> {
                 ttl,
                 record_type: wire_type,
             },
-            Response::NotFound { ttl, proof } => Reply::Negative {
+            Response::Settled(Settled::NameNotFound { ttl, proof }) => Reply::Negative {
                 name: wire_name,
                 ttl,
                 code: ResponseCode::NXDomain,
@@ -88,7 +88,7 @@ impl<R: Responder> Handler<R> {
             // What breaks if you change it: returning NXDOMAIN here makes a device conclude an
             // IPv4-only site does not exist at all once it asks for AAAA, so it stops trying
             // IPv4 too.
-            Response::NoRecords { ttl, proof } => Reply::Negative {
+            Response::Settled(Settled::NoRecordsOfType { ttl, proof }) => Reply::Negative {
                 name: wire_name,
                 ttl,
                 code: ResponseCode::NoError,

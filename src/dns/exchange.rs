@@ -23,7 +23,7 @@ use hickory_resolver::{NameServerPool, PoolContext, TlsConfig};
 use hickory_server::net::{DnsError, NetError, NoRecords};
 use thiserror::Error;
 
-use super::{Answer, Proof, Query, RecordType, Records};
+use super::{Answer, MAX_NEGATIVE_TTL, Proof, Query, RecordType, Records, Settled};
 use crate::config::{Upstream, UpstreamProtocol};
 
 /// How long one outbound query waits on one upstream. On timeout it moves to the next
@@ -203,10 +203,10 @@ impl Exchange {
 
     fn classify(&self, result: Result<DnsResponse, NetError>) -> Result<Answer, ExchangeError> {
         match result {
-            Ok(response) => Ok(Answer::Records(Records::from_wire(
+            Ok(response) => Ok(Answer::Settled(Settled::Records(Records::from_wire(
                 response.answers.to_vec(),
                 response.authorities.to_vec(),
-            ))),
+            )))),
             Err(NetError::Dns(DnsError::NoRecordsFound(empty))) => Ok(negative(&empty)),
             // Any other response code (REFUSED, NOTIMP, FORMERR…) is still an answer: counted
             // as the upstream failing, a device asking for zone transfers would demote it.
@@ -249,12 +249,6 @@ fn signatures_requested() -> Edns {
 /// with no visible reason.
 const DEFAULT_NEGATIVE_TTL: Duration = Duration::from_secs(60);
 
-/// The longest a device is told to remember "does not exist": the low end of RFC 2308's "one
-/// to three hours", as the cache's own ceiling is.
-/// What breaks if you change it: a newly registered domain stays unreachable on a device for
-/// whatever the upstream asked, a day or more, after the cache here has long forgotten it.
-const MAX_NEGATIVE_TTL: Duration = Duration::from_secs(60 * 60);
-
 /// Translates an upstream's negative response into an answer. The response code decides
 /// between "the name does not exist" and "no records of that type". The proof keeps the
 /// upstream's authority section with its TTLs cut to the same limit, so a device that
@@ -271,9 +265,9 @@ fn negative(empty: &NoRecords) -> Answer {
         .unwrap_or_default();
     let proof = Proof::from_wire(authority, ceiling);
     if empty.response_code == ResponseCode::NXDomain {
-        Answer::NameNotFound { ttl, proof }
+        Answer::Settled(Settled::NameNotFound { ttl, proof })
     } else {
-        Answer::NoRecordsOfType { ttl, proof }
+        Answer::Settled(Settled::NoRecordsOfType { ttl, proof })
     }
 }
 
@@ -326,11 +320,11 @@ mod tests {
         // does not exist and stop trying IPv4 as well.
         assert!(matches!(
             negative(&empty_response(ResponseCode::NXDomain, Some(30))),
-            Answer::NameNotFound { ttl, .. } if ttl == Duration::from_secs(30)
+            Answer::Settled(Settled::NameNotFound { ttl, .. }) if ttl == Duration::from_secs(30)
         ));
         assert!(matches!(
             negative(&empty_response(ResponseCode::NoError, Some(30))),
-            Answer::NoRecordsOfType { .. }
+            Answer::Settled(Settled::NoRecordsOfType { .. })
         ));
     }
 
@@ -340,11 +334,11 @@ mod tests {
     fn a_negative_answer_is_remembered_for_at_most_an_hour() {
         assert!(matches!(
             negative(&empty_response(ResponseCode::NXDomain, Some(86_400))),
-            Answer::NameNotFound { ttl, .. } if ttl == Duration::from_secs(3600)
+            Answer::Settled(Settled::NameNotFound { ttl, .. }) if ttl == Duration::from_secs(3600)
         ));
         assert!(matches!(
             negative(&empty_response(ResponseCode::NoError, Some(900))),
-            Answer::NoRecordsOfType { ttl, .. } if ttl == Duration::from_secs(900)
+            Answer::Settled(Settled::NoRecordsOfType { ttl, .. }) if ttl == Duration::from_secs(900)
         ));
     }
 
@@ -361,7 +355,7 @@ mod tests {
         let mut empty = empty_response(ResponseCode::NXDomain, Some(86_400));
         empty.authorities = Some(authority.into());
 
-        let Answer::NameNotFound { ttl, proof } = negative(&empty) else {
+        let Answer::Settled(Settled::NameNotFound { ttl, proof }) = negative(&empty) else {
             panic!("an NXDOMAIN is a name not found");
         };
         assert_eq!(ttl, Duration::from_secs(3600));
@@ -406,7 +400,7 @@ mod tests {
     fn a_missing_negative_ttl_falls_back_to_the_default() {
         assert!(matches!(
             negative(&empty_response(ResponseCode::NXDomain, None)),
-            Answer::NameNotFound { ttl, .. } if ttl == DEFAULT_NEGATIVE_TTL
+            Answer::Settled(Settled::NameNotFound { ttl, .. }) if ttl == DEFAULT_NEGATIVE_TTL
         ));
     }
 
