@@ -8,8 +8,8 @@
 //! domains.
 //!
 //! What breaks if you change it: archives live in `weekly/` under the journal directory,
-//! and journal expiry only matches `.tsv`, so it leaves them alone. Before changing the
-//! file name or extension, check that the expiry pass
+//! and journal expiry only matches the names of journal files, so it leaves them alone.
+//! Before changing the file name or extension, check that the expiry pass
 //! (`journal::writer::remove_files_before`) will not start deleting them as journal files.
 
 use std::os::unix::fs::DirBuilderExt;
