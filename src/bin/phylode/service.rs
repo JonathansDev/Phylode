@@ -13,7 +13,7 @@ use std::time::Duration;
 use phylode::cache::Cache;
 use phylode::config::Config;
 use phylode::dns::{self, Listener};
-use phylode::gatekeeper::Gatekeeper;
+use phylode::gatekeeper::{Gatekeeper, Parts};
 use phylode::health;
 use phylode::install;
 use phylode::journal::{self, EventKind, Journal, LocalZone};
@@ -197,19 +197,17 @@ async fn run(config: Config) -> Result<(), String> {
         .counting_as_inside(config.served_networks())
         .reading_nat64(config.nat64_prefixes())
         .attached_to(attached.clone());
-    let gatekeeper = Arc::new(
-        Gatekeeper::new(
-            lists.allowlist().clone(),
-            lists.blocklist().clone(),
-            cache,
-            conductor,
-            journal,
-            config.block_ttl(),
-            rebind_guard,
-        )
-        .serving_on(own_addresses)
-        .answering(ServedNetworks::new(config.served_networks(), attached)),
-    );
+    let gatekeeper = Arc::new(Gatekeeper::new(Parts {
+        allowlist: lists.allowlist().clone(),
+        blocklist: lists.blocklist().clone(),
+        cache,
+        conductor,
+        journal,
+        block_ttl: config.block_ttl(),
+        rebind_guard,
+        served: ServedNetworks::new(config.served_networks(), attached),
+        own_addresses,
+    }));
     dns::serve(listener, gatekeeper)
         .await
         .map_err(|error| format!("Service stopped: {error}"))

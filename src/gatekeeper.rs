@@ -15,8 +15,7 @@ use crate::dns::{Answer, Proof, Query, RecordType, Responder, Response, Settled,
 use crate::health;
 use crate::journal::{Disposition, EventKind, Journal, Record, USER_ALLOWED};
 use crate::policy::{
-    self, Admit, Allowlist, AttachedNetworks, Blocklist, RateLimit, RebindGuard, Rebinding,
-    ServedNetworks, Verdict,
+    self, Admit, Allowlist, Blocklist, RateLimit, RebindGuard, Rebinding, ServedNetworks, Verdict,
 };
 use crate::upstream::{Conductor, Outcome};
 
@@ -45,74 +44,83 @@ enum Allowance {
     AppleService,
 }
 
+/// Everything a gatekeeper is built from. Each field has to be given, so none can be forgotten.
+#[derive(Debug)]
+pub struct Parts {
+    pub allowlist: Allowlist,
+    pub blocklist: Blocklist,
+    pub cache: Arc<Cache>,
+    pub conductor: Arc<Conductor>,
+    pub journal: Journal,
+    /// How long a device remembers an answer Phylode made up itself: a block, or a name that
+    /// only means something inside the network.
+    pub block_ttl: Duration,
+    pub rebind_guard: RebindGuard,
+    /// Which devices get answers.
+    pub served: ServedNetworks,
+    /// The addresses the service is bound to, which its own health check asks from.
+    ///
+    /// What breaks if you change it: leave out a LAN address it is bound to and probes from
+    /// there are treated as ordinary queries — journalled and sent upstream.
+    pub own_addresses: Vec<IpAddr>,
+}
+
 /// The gatekeeper itself.
 #[derive(Debug)]
 pub struct Gatekeeper {
-    allowlist: Allowlist,
-    blocklist: Blocklist,
-    cache: Arc<Cache>,
-    conductor: Arc<Conductor>,
-    journal: Journal,
-    block_ttl: Duration,
-    rebind_guard: RebindGuard,
+    parts: Parts,
     rate_limit: RateLimit,
     /// The Apple hard rules' own allowance, counted apart from `rate_limit`.
     apple_rate_limit: RateLimit,
-    served: ServedNetworks,
-    own_addresses: Vec<IpAddr>,
 }
 
 impl Gatekeeper {
-    /// Tells the gatekeeper which addresses it is bound to, so it can recognize health check
-    /// probes arriving from them.
-    ///
-    /// What breaks if you change it: bound to a LAN address without calling this, probes are
-    /// treated as ordinary queries — journalled and sent upstream.
-    pub fn serving_on(mut self, addresses: Vec<IpAddr>) -> Self {
-        self.own_addresses = addresses;
-        self
-    }
-
-    /// Which devices get answers; without this, the private ranges only.
-    pub fn answering(mut self, served: ServedNetworks) -> Self {
-        self.served = served;
-        self
-    }
-
-    pub fn new(
-        allowlist: Allowlist,
-        blocklist: Blocklist,
-        cache: Arc<Cache>,
-        conductor: Arc<Conductor>,
-        journal: Journal,
-        block_ttl: Duration,
-        rebind_guard: RebindGuard,
-    ) -> Self {
+    pub fn new(parts: Parts) -> Self {
         Self {
+            parts,
+            rate_limit: RateLimit::new(),
+            apple_rate_limit: RateLimit::new(),
+        }
+    }
+
+    /// Passes through the locks a query waits on, so a health check probe goes unanswered when
+    /// one of them has seized up and the service is "alive but stuck".
+    ///
+    /// What breaks if you change it: a lock not passed here can seize up, leave every device
+    /// without answers and still read as healthy. Both types are taken apart field by field so
+    /// that a new part does not compile until someone decides whether it belongs here.
+    fn pass_through_locks(&self, query: &Query) {
+        let Self {
+            parts,
+            rate_limit: _,
+            apple_rate_limit: _,
+        } = self;
+        let Parts {
             allowlist,
             blocklist,
             cache,
-            conductor,
-            journal,
-            block_ttl,
-            rebind_guard,
-            rate_limit: RateLimit::new(),
-            apple_rate_limit: RateLimit::new(),
-            served: ServedNetworks::new(&[], AttachedNetworks::default()),
-            own_addresses: Vec::new(),
-        }
+            conductor: _,
+            journal: _,
+            block_ttl: _,
+            rebind_guard: _,
+            served: _,
+            own_addresses: _,
+        } = parts;
+        let _ = allowlist.allows(query.name().as_str());
+        let _ = blocklist.lookup(query.name().as_str());
+        let _ = cache.get(query);
     }
 
     async fn forward(&self, query: &Query, write: CacheWrite) -> (Response, Disposition) {
         // A fresh cache entry is returned directly. A stale one is held back — it is only
         // used if every upstream really is down.
-        let stale = match self.cache.get(query) {
+        let stale = match self.parts.cache.get(query) {
             Hit::Fresh(cached) => return self.serve_cached(query, cached, write),
             Hit::Stale(cached) => Some(cached),
             Hit::Miss => None,
         };
 
-        match self.conductor.resolve(query).await {
+        match self.parts.conductor.resolve(query).await {
             Outcome::Answered { answer, signature } => {
                 self.deliver(query, answer, write, signature)
             }
@@ -155,7 +163,8 @@ impl Gatekeeper {
         let Settled::Records(records) = answer else {
             return false;
         };
-        self.rebind_guard
+        self.parts
+            .rebind_guard
             .inspect(query.name().as_str(), &records.addresses())
             == Rebinding::Blocked
     }
@@ -166,7 +175,7 @@ impl Gatekeeper {
     fn discarded_inward(&self) -> (Response, Disposition) {
         (
             Response::Settled(Settled::NoRecordsOfType {
-                ttl: self.block_ttl,
+                ttl: self.parts.block_ttl,
                 proof: Proof::default(),
             }),
             Disposition::Rebind,
@@ -195,7 +204,7 @@ impl Gatekeeper {
         write: CacheWrite,
         signature: Signature,
     ) -> (Response, Disposition) {
-        if signature == Signature::Bogus && !self.allowlist.allows(query.name().as_str()) {
+        if signature == Signature::Bogus && !self.parts.allowlist.allows(query.name().as_str()) {
             return (Response::Failure, Disposition::DnssecBogus);
         }
         // The upstream answered, and answered with a failure. **This is not the upstream being
@@ -210,7 +219,7 @@ impl Gatekeeper {
             return self.discarded_inward();
         }
         if write == CacheWrite::Allowed && signature == Signature::NotFlagged {
-            self.cache.insert(query.clone(), answer.clone());
+            self.parts.cache.insert(query.clone(), answer.clone());
         }
         (Response::Settled(answer), disposition_for(write))
     }
@@ -219,7 +228,8 @@ impl Gatekeeper {
     /// by the user.
     fn cloaked_target(&self, records: &crate::dns::Records) -> Option<String> {
         records.alias_targets().into_iter().find(|target| {
-            self.blocklist.lookup(target) == Verdict::Blocked && !self.allowlist.allows(target)
+            self.parts.blocklist.lookup(target) == Verdict::Blocked
+                && !self.parts.allowlist.allows(target)
         })
     }
 
@@ -237,9 +247,9 @@ impl Gatekeeper {
     /// reach captive/push and falls back to an unfiltered resolver. Exempting Apple's hosts
     /// altogether instead lets any device send made-up names under `push.apple.com` without end.
     fn admit(&self, client: IpAddr, allowance: Allowance) -> bool {
-        if let Admit::No { first } = self.served.admit(client) {
+        if let Admit::No { first } = self.parts.served.admit(client) {
             if first {
-                self.journal.event(
+                self.parts.journal.event(
                     EventKind::OutsideClient,
                     client.to_string(),
                     format_args!(
@@ -260,7 +270,7 @@ impl Gatekeeper {
                     "{client} made more than {} {kind} in one minute",
                     crate::policy::ratelimit::MAX_PER_WINDOW
                 );
-                self.journal.event(
+                self.parts.journal.event(
                     EventKind::RateLimited,
                     &*detail,
                     format_args!("Not answering for the rest of the minute: {detail}"),
@@ -278,7 +288,7 @@ impl Gatekeeper {
         disposition: Disposition,
         reason: impl Into<Cow<'static, str>>,
     ) {
-        self.journal.record(Record {
+        self.parts.journal.record(Record {
             at: SystemTime::now(),
             client,
             name: query.name().to_string(),
@@ -351,21 +361,17 @@ impl Responder for Gatekeeper {
         // statistics it would only ever be noise.
         // Not touching the upstreams is equally deliberate: the health check must still pass
         // while the internet is down, or one outage turns into an endless restart loop.
-        if health::is_probe(query.name().as_str(), client, &self.own_addresses) {
-            // Walk through the allowlist, blocklist and cache locks before answering: if any
-            // of the three seizes up, the probe cannot be answered and the health check sees
-            // "alive but stuck". What breaks if you change it: drop these three lines and
-            // all three kinds of deadlock read as healthy.
-            let _ = self.allowlist.allows(query.name().as_str());
-            let _ = self.blocklist.lookup(query.name().as_str());
-            let _ = self.cache.get(query);
+        if health::is_probe(query.name().as_str(), client, &self.parts.own_addresses) {
+            self.pass_through_locks(query);
             return Response::Settled(Settled::NameNotFound {
-                ttl: self.block_ttl,
+                ttl: self.parts.block_ttl,
                 proof: Proof::default(),
             });
         }
 
-        let allowance = if Allowlist::hard_allows(query.name().as_str()) {
+        let name = query.name().as_str();
+        let apple_service = Allowlist::hard_allows(name);
+        let allowance = if apple_service {
             Allowance::AppleService
         } else {
             Allowance::Ordinary
@@ -380,13 +386,13 @@ impl Responder for Gatekeeper {
         // internal exceptions are forwarded as usual. A bare host name is local only for the
         // lookups that find a host: no public name has an address without a dot, while a
         // validating device may still ask for a top-level domain's other records.
-        let bare_host = policy::local_zone::is_bare_name(query.name().as_str())
+        let bare_host = policy::local_zone::is_bare_name(name)
             && matches!(
                 query.record_type(),
                 RecordType::A | RecordType::Aaaa | RecordType::Https
             );
-        if (bare_host || policy::local_zone::is_local(query.name().as_str()))
-            && !self.rebind_guard.is_internal_domain(query.name().as_str())
+        if (bare_host || policy::local_zone::is_local(name))
+            && !self.parts.rebind_guard.is_internal_domain(name)
         {
             self.log(
                 query,
@@ -395,7 +401,7 @@ impl Responder for Gatekeeper {
                 "internal network name; not sent outside",
             );
             return Response::Settled(Settled::NameNotFound {
-                ttl: self.block_ttl,
+                ttl: self.parts.block_ttl,
                 proof: Proof::default(),
             });
         }
@@ -405,9 +411,8 @@ impl Responder for Gatekeeper {
         // An allowlist hit still goes through the forwarding path's own verdict rather than
         // being hardcoded as "allowed" — when every upstream is down, or the answer is
         // dropped by the rebinding defence, the journal has to say what actually happened.
-        let name = query.name().as_str();
-        if self.allowlist.allows(name) {
-            let reason = if Allowlist::hard_allows(name) {
+        if self.parts.allowlist.allows(name) {
+            let reason = if apple_service {
                 APPLE_SERVICE
             } else {
                 USER_ALLOWED
@@ -417,10 +422,10 @@ impl Responder for Gatekeeper {
             return response;
         }
 
-        let Some(write) = cache_write_for(self.blocklist.lookup(name)) else {
+        let Some(write) = cache_write_for(self.parts.blocklist.lookup(name)) else {
             self.log(query, client, Disposition::Blocked, "blocklist");
             return Response::Blocked {
-                ttl: self.block_ttl,
+                ttl: self.parts.block_ttl,
             };
         };
         let (response, disposition) = self.forward(query, write).await;
@@ -446,7 +451,7 @@ impl Responder for Gatekeeper {
                 format!("blocklist (alias points at {target})"),
             );
             return Response::Blocked {
-                ttl: self.block_ttl,
+                ttl: self.parts.block_ttl,
             };
         }
         self.log(query, client, disposition, "");
@@ -480,6 +485,7 @@ mod tests {
     use super::*;
     use crate::config::Config;
     use crate::dns::Name;
+    use crate::policy::AttachedNetworks;
 
     fn parts(blocklist: Blocklist) -> (Gatekeeper, Arc<Cache>) {
         parts_with(blocklist, Journal::disabled())
@@ -499,20 +505,18 @@ mod tests {
                 .unwrap();
         let conductor = Arc::new(Conductor::new(config.upstreams()).unwrap());
         let cache = Arc::new(Cache::new(100, Duration::from_secs(60 * 60)));
-        let gatekeeper = Gatekeeper::new(
-            Allowlist::new(),
+        let gatekeeper = Gatekeeper::new(Parts {
+            allowlist: Allowlist::new(),
             blocklist,
-            Arc::clone(&cache),
+            cache: Arc::clone(&cache),
             conductor,
             journal,
-            Duration::from_secs(2),
+            block_ttl: Duration::from_secs(2),
             rebind_guard,
-        )
-        // The network the test devices (192.168.0.x and 192.168.1.x) are on.
-        .answering(ServedNetworks::new(
-            &[],
-            AttachedNetworks::fixed(&["192.168.0.0/23"]),
-        ));
+            // The network the test devices (192.168.0.x and 192.168.1.x) are on.
+            served: ServedNetworks::new(&[], AttachedNetworks::fixed(&["192.168.0.0/23"])),
+            own_addresses: Vec::new(),
+        });
         (gatekeeper, cache)
     }
 
@@ -618,7 +622,12 @@ mod tests {
             .await;
         assert_eq!(cache.len(), 0);
 
-        assert!(gatekeeper.journal.flush_blocking(Duration::from_secs(5)));
+        assert!(
+            gatekeeper
+                .parts
+                .journal
+                .flush_blocking(Duration::from_secs(5))
+        );
         let mut written = String::new();
         for entry in std::fs::read_dir(&dir).unwrap().flatten() {
             written.push_str(&std::fs::read_to_string(entry.path()).unwrap_or_default());
@@ -652,8 +661,8 @@ mod tests {
         .unwrap();
         let ourselves: IpAddr = "192.168.0.192".parse().unwrap();
         let other_device: IpAddr = "192.168.0.20".parse().unwrap();
-        let (gatekeeper, _) = parts_with(Blocklist::new(), journal);
-        let gatekeeper = gatekeeper.serving_on(vec![ourselves]);
+        let (mut gatekeeper, _) = parts_with(Blocklist::new(), journal);
+        gatekeeper.parts.own_addresses = vec![ourselves];
         let q = query(crate::health::PROBE_NAME);
 
         assert!(matches!(
@@ -662,7 +671,12 @@ mod tests {
         ));
         let _ = gatekeeper.respond(&q, other_device).await;
 
-        assert!(gatekeeper.journal.flush_blocking(Duration::from_secs(5)));
+        assert!(
+            gatekeeper
+                .parts
+                .journal
+                .flush_blocking(Duration::from_secs(5))
+        );
         let mut written = String::new();
         for entry in std::fs::read_dir(&dir).unwrap().flatten() {
             written.push_str(&std::fs::read_to_string(entry.path()).unwrap_or_default());
@@ -691,7 +705,7 @@ mod tests {
         );
         // Saturate the upstream slots: anything actually forwarded gets a failure, while
         // anything answered locally gets "does not exist".
-        let _all = gatekeeper.conductor.occupy_all();
+        let _all = gatekeeper.parts.conductor.occupy_all();
         let device: IpAddr = "192.168.0.20".parse().unwrap();
 
         for name in [
@@ -778,7 +792,10 @@ mod tests {
             Response::Settled(Settled::Records(_))
         ));
 
-        gatekeeper.allowlist.load_from_str("tracker.evil.net\n");
+        gatekeeper
+            .parts
+            .allowlist
+            .load_from_str("tracker.evil.net\n");
         assert!(
             matches!(
                 gatekeeper.respond(&cloaked, device).await,
@@ -964,7 +981,10 @@ mod tests {
         )
         .unwrap();
         let (gatekeeper, cache) = parts_with(Blocklist::new(), journal);
-        gatekeeper.allowlist.load_from_str("shop.example.com\n");
+        gatekeeper
+            .parts
+            .allowlist
+            .load_from_str("shop.example.com\n");
         let address: IpAddr = "93.184.216.34".parse().unwrap();
         for name in ["shop.example.com", "captive.apple.com"] {
             let q = query(name);
@@ -977,7 +997,12 @@ mod tests {
             ));
         }
 
-        assert!(gatekeeper.journal.flush_blocking(Duration::from_secs(5)));
+        assert!(
+            gatekeeper
+                .parts
+                .journal
+                .flush_blocking(Duration::from_secs(5))
+        );
         let mut written = String::new();
         for entry in std::fs::read_dir(&dir).unwrap().flatten() {
             written.push_str(&std::fs::read_to_string(entry.path()).unwrap_or_default());
@@ -1074,21 +1099,11 @@ mod tests {
     /// site can be let through at once; neither is cached, and a clean answer is served.
     #[test]
     fn an_answer_that_failed_its_signature_is_refused_unless_allowed() {
-        let config =
-            Config::parse("listen = 127.0.0.1:5353\nupstream = tls 1.1.1.1 cloudflare-dns.com\n")
-                .unwrap();
-        let allowlist = Allowlist::new();
-        let cache = Arc::new(Cache::new(100, Duration::from_secs(60 * 60)));
-        let gatekeeper = Gatekeeper::new(
-            allowlist.clone(),
-            Blocklist::new(),
-            Arc::clone(&cache),
-            Arc::new(Conductor::new(config.upstreams()).unwrap()),
-            Journal::disabled(),
-            Duration::from_secs(2),
-            RebindGuard::new(),
-        );
-        allowlist.load_from_str("allowed.example.com\n");
+        let (gatekeeper, cache) = parts(Blocklist::new());
+        gatekeeper
+            .parts
+            .allowlist
+            .load_from_str("allowed.example.com\n");
 
         let (q, answer) = upstream_answer("forged.example.com", &[ip("203.0.113.9")]);
         let (response, disposition) =
@@ -1191,7 +1206,7 @@ mod tests {
 
         // Saturate the upstream slots: anything actually sent can only fail, so getting an
         // answer proves it came from the cache.
-        let _all = gatekeeper.conductor.occupy_all();
+        let _all = gatekeeper.parts.conductor.occupy_all();
         let device: IpAddr = "192.168.0.20".parse().unwrap();
         assert!(matches!(
             gatekeeper.respond(&typo, device).await,
@@ -1340,7 +1355,7 @@ mod tests {
     #[tokio::test]
     async fn too_many_in_flight_queries_fail_rather_than_queue() {
         let (gatekeeper, _) = parts(Blocklist::new());
-        let _all = gatekeeper.conductor.occupy_all();
+        let _all = gatekeeper.parts.conductor.occupy_all();
         let (response, disposition) = gatekeeper
             .forward(&query("busy.example.com"), CacheWrite::Allowed)
             .await;
@@ -1376,7 +1391,7 @@ mod tests {
 
         // Apple hard rules are exempt from rate limiting. Saturate the upstream slots first
         // so this answers without needing the network.
-        let _all = gatekeeper.conductor.occupy_all();
+        let _all = gatekeeper.parts.conductor.occupy_all();
         assert!(
             !matches!(
                 gatekeeper.respond(&query("captive.apple.com"), noisy).await,
@@ -1396,7 +1411,7 @@ mod tests {
         let blocklist = Blocklist::new();
         blocklist.load_from_str("ads.example.com");
         let (gatekeeper, _) = parts(blocklist);
-        let _all = gatekeeper.conductor.occupy_all();
+        let _all = gatekeeper.parts.conductor.occupy_all();
         let noisy: IpAddr = "192.168.1.20".parse().unwrap();
         for n in 0..crate::policy::ratelimit::MAX_PER_WINDOW {
             let made_up = query(&format!("x{n}.push.apple.com"));
