@@ -29,8 +29,8 @@
 ## Module layering
 
 `dns/` protocol layer, **the only place that touches the external DNS library** |
-`upstream/` upstream rotation | `policy/` blocklist, allowlist, local zones, rate limiting,
-rebinding defence | `cache/` bounded answer cache | `journal/` query and event journal |
+`upstream/` upstream rotation | `policy/` blocklist, allowlist and their
+loading (`lists.rs`), local zones, rate limiting, rebinding defence | `cache/` bounded answer cache | `journal/` query and event journal |
 `report/` weekly summary | `config/` first-party parser | `cli/` commands |
 `install/` sets the boot service up and removes it, and puts the version before back when a
 new one does not keep answering | `upgrade/` the root helper that takes over a new version

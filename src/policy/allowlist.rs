@@ -9,9 +9,10 @@
 
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::{Arc, RwLock};
 
 use thiserror::Error;
+
+use super::Shared;
 
 /// Apple services that must never be blocked under any circumstances.
 ///
@@ -54,13 +55,9 @@ pub enum AllowlistError {
 }
 
 /// The allowlist. Cloning is cheap; clones share one set of contents.
-///
-/// What breaks if you change it: every query reads this, so a lookup takes the read lock,
-/// clones the inner `Arc` and releases — the same pattern as the blocklist. Holding the set
-/// directly would copy every user entry on every query.
 #[derive(Clone, Debug, Default)]
 pub struct Allowlist {
-    user: Arc<RwLock<Arc<HashSet<String>>>>,
+    user: Shared<HashSet<String>>,
 }
 
 impl Allowlist {
@@ -71,7 +68,7 @@ impl Allowlist {
     /// Whether this name is allowed unconditionally. The domain itself or any of its
     /// parents matching counts.
     pub fn allows(&self, name: &str) -> bool {
-        let user = self.snapshot();
+        let user = self.user.get();
         super::any_suffix(name, |rest| {
             APPLE_HARD_ALLOW.contains(&rest) || user.contains(rest)
         })
@@ -86,7 +83,7 @@ impl Allowlist {
 
     /// How many entries the user added. Hard rules are not counted.
     pub fn user_len(&self) -> usize {
-        self.snapshot().len()
+        self.user.get().len()
     }
 
     /// The hardcoded Apple rules, for status reporting.
@@ -99,16 +96,10 @@ impl Allowlist {
     /// A missing file counts as an empty list — that is the normal state before anything has
     /// been allowed, not an error.
     pub fn load_from_file(&self, path: &Path) -> Result<usize, AllowlistError> {
-        let text = match std::fs::read_to_string(path) {
-            Ok(text) => text,
-            Err(source) if source.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(source) => {
-                return Err(AllowlistError::Io {
-                    path: path.to_path_buf(),
-                    source,
-                });
-            }
-        };
+        let text = super::read_own_list(path).map_err(|source| AllowlistError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
         Ok(self.load_from_str(&text))
     }
 
@@ -116,19 +107,8 @@ impl Allowlist {
         let entries: HashSet<String> = super::list_domains(text).collect();
 
         let len = entries.len();
-        let entries = Arc::new(entries);
-        match self.user.write() {
-            Ok(mut guard) => *guard = entries,
-            Err(poisoned) => *poisoned.into_inner() = entries,
-        }
+        self.user.replace(entries);
         len
-    }
-
-    fn snapshot(&self) -> Arc<HashSet<String>> {
-        match self.user.read() {
-            Ok(guard) => guard.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
-        }
     }
 }
 

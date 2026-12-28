@@ -5,7 +5,7 @@
 //! What breaks if you change it: move list loading ahead of serving and the whole network
 //! waits for a list download to finish before it has working name resolution.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,15 +17,12 @@ use phylode::gatekeeper::Gatekeeper;
 use phylode::health;
 use phylode::install;
 use phylode::journal::{self, EventKind, Journal, LocalZone};
-use phylode::log_line;
-use phylode::policy::{
-    Allowlist, AttachedNetworks, Blocklist, BlocklistError, RebindGuard, ServedNetworks,
-    held_entries, held_path,
-};
+use phylode::policy::{AttachedNetworks, Lists, RebindGuard, ServedNetworks};
 use phylode::report;
 use phylode::upstream::{self, Conductor};
+use phylode::{log_line, plural};
 
-use crate::{load_config, local_zone, plural};
+use crate::{load_config, local_zone};
 
 /// How often to check whether the list files changed on disk.
 ///
@@ -109,8 +106,7 @@ async fn run(config: Config) -> Result<(), String> {
         }
     };
 
-    let blocklist = Blocklist::new();
-    let allowlist = Allowlist::new();
+    let lists = Lists::new(&config);
 
     let zone = local_zone();
     let journal = match Journal::start(
@@ -143,12 +139,7 @@ async fn run(config: Config) -> Result<(), String> {
             config.journal_retention_days()
         ),
     );
-    spawn_reloader(
-        blocklist.clone(),
-        allowlist.clone(),
-        config.clone(),
-        journal.clone(),
-    );
+    spawn_reloader(lists.clone(), journal.clone());
 
     if journal.is_open() {
         spawn_archiver(config.clone(), zone);
@@ -208,8 +199,8 @@ async fn run(config: Config) -> Result<(), String> {
         .attached_to(attached.clone());
     let gatekeeper = Arc::new(
         Gatekeeper::new(
-            allowlist,
-            blocklist,
+            lists.allowlist().clone(),
+            lists.blocklist().clone(),
             cache,
             conductor,
             journal,
@@ -299,206 +290,20 @@ fn spawn_archiver(config: Config, zone: LocalZone) {
     });
 }
 
-/// Background task: load once, then periodically check whether the files changed and reload
-/// only the list whose files changed.
+/// Background task: load the lists once, then reload the ones whose files changed.
 ///
 /// What breaks if you change it: the first load deliberately does not block startup. When
 /// loading fails every query is allowed through, but the reason has to be printed where
-/// someone can see it. The two lists are fingerprinted separately because `phylode allow`
-/// only touches the small allowlist; reloading the million-entry blocklist for it would
-/// cost seconds of CPU and a second copy of the list in memory each time.
-fn spawn_reloader(blocklist: Blocklist, allowlist: Allowlist, config: Config, journal: Journal) {
+/// someone can see it.
+fn spawn_reloader(lists: Lists, journal: Journal) {
     tokio::spawn(async move {
-        let mut lists_seen = None;
-        let mut allow_seen = None;
-        let mut held_seen = None;
         loop {
-            let held_paths: Vec<PathBuf> = config
-                .blocklists()
-                .iter()
-                .map(|list| held_path(list))
-                .collect();
-            let held = fingerprint(held_paths.iter().map(PathBuf::as_path));
-            if held_seen.as_ref() != Some(&held) {
-                held_seen = Some(held);
-                report_held(&config, &journal);
-            }
-            let lists = fingerprint(
-                config
-                    .blocklists()
-                    .iter()
-                    .map(PathBuf::as_path)
-                    .chain(config.user_blocklist()),
-            );
-            if lists_seen.as_ref() != Some(&lists) {
-                lists_seen = Some(lists);
-                reload_blocklist(&blocklist, &config, &journal).await;
-            }
-            if let Some(path) = config.allowlist() {
-                let allow = fingerprint([path]);
-                if allow_seen.as_ref() != Some(&allow) {
-                    allow_seen = Some(allow);
-                    reload_allowlist(&allowlist, path, &journal).await;
-                }
-            }
+            let (lists, journal) = (lists.clone(), journal.clone());
+            let _ = tokio::task::spawn_blocking(move || {
+                lists.refresh(|news| news.record(&journal));
+            })
+            .await;
             tokio::time::sleep(RELOAD_INTERVAL).await;
         }
     });
-}
-
-/// Journals each list whose daily update is being held back, so the weekly summary shows it.
-/// Runs at start-up and whenever a held download appears, changes or goes.
-fn report_held(config: &Config, journal: &Journal) {
-    for list in config.blocklists() {
-        let Some(entries) = held_entries(list) else {
-            continue;
-        };
-        let name = list.file_name().unwrap_or_default().to_string_lossy();
-        let detail = format!("{name}: update has {}", plural(entries, "entry", "entries"));
-        journal.event(
-            EventKind::BlocklistHeld,
-            &*detail,
-            format_args!("Blocklist update set aside, under half the list in use: {detail}"),
-        );
-    }
-}
-
-async fn reload_blocklist(blocklist: &Blocklist, config: &Config, journal: &Journal) {
-    let blocklist = blocklist.clone();
-    let required: Vec<PathBuf> = config.blocklists().to_vec();
-    let optional: Vec<PathBuf> = config
-        .user_blocklist()
-        .map(PathBuf::from)
-        .into_iter()
-        .collect();
-    let journal = journal.clone();
-
-    let _ = tokio::task::spawn_blocking(move || {
-        let load = blocklist.load_all(&required, &optional);
-        for restored in &load.restored {
-            journal.event(
-                EventKind::BlocklistRestored,
-                restored.to_string(),
-                format_args!("Blocklist could not be used at startup: {restored}"),
-            );
-        }
-        report_load(load.outcome, &blocklist, &journal);
-    })
-    .await;
-}
-
-/// Logs and journals how a blocklist load ended.
-fn report_load(outcome: Result<usize, BlocklistError>, blocklist: &Blocklist, journal: &Journal) {
-    match outcome {
-        Ok(count) => {
-            let domains = plural(count, "domain", "domains");
-            journal.event(
-                EventKind::BlocklistLoaded,
-                &*domains,
-                format_args!("{}: {domains}", install::BLOCKLIST_LOADED),
-            );
-        }
-        // A failed load leaves any list loaded before in place, or at startup uses the files
-        // that did read, so whether the network is unprotected depends on whether anything is
-        // loaded now; the journal has to tell them apart or the weekly summary reports a gap
-        // that did not happen.
-        Err(error) => match blocklist.loaded_len() {
-            Some(loaded) => journal.event(
-                EventKind::BlocklistKept,
-                error.to_string(),
-                format_args!(
-                    "Not every blocklist could be used: {error}. Still blocking with the lists \
-                     already loaded ({}).",
-                    plural(loaded, "domain", "domains")
-                ),
-            ),
-            None => journal.event(
-                EventKind::BlocklistFailed,
-                error.to_string(),
-                format_args!("Blocklist failed to load; allowing everything for now: {error}"),
-            ),
-        },
-    }
-}
-
-async fn reload_allowlist(allowlist: &Allowlist, path: &Path, journal: &Journal) {
-    let allowlist = allowlist.clone();
-    let path = path.to_path_buf();
-    let journal = journal.clone();
-
-    let _ = tokio::task::spawn_blocking(move || match allowlist.load_from_file(&path) {
-        Ok(count) => log_line!(
-            "Allowlist loaded: {} (plus {} hardcoded Apple rules)",
-            plural(count, "entry", "entries"),
-            Allowlist::hard_rules().len()
-        ),
-        Err(error) => {
-            // A failed read leaves the entries already loaded in place; at start-up there are
-            // none yet.
-            journal.event(
-                EventKind::AllowlistFailed,
-                error.to_string(),
-                format_args!(
-                    "Warning: the allowlist could not be read, so the entries loaded before stay \
-                     in effect (none if the service just started) alongside the hardcoded Apple \
-                     rules: {error}"
-                ),
-            );
-        }
-    })
-    .await;
-}
-
-/// Fingerprints each file by inode, nanosecond modification time and size; a change means
-/// reload.
-///
-/// What breaks if you change it: `phylode allow` writes to a staging file and renames it,
-/// which changes the inode every time. Drop the inode and compare only whole seconds and
-/// size, and allowing two domains of equal length within the same second silently loses the
-/// second one.
-fn fingerprint<'a>(paths: impl IntoIterator<Item = &'a Path>) -> String {
-    use std::os::unix::fs::MetadataExt;
-
-    let mut parts = Vec::new();
-    for path in paths {
-        let mark = std::fs::metadata(path)
-            .ok()
-            .map(|meta| {
-                let modified = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0);
-                format!("{}:{modified}:{}", meta.ino(), meta.len())
-            })
-            .unwrap_or_else(|| "missing".to_string());
-        parts.push(format!("{}={mark}", path.display()));
-    }
-    parts.join("|")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Should change: replacing an allowlist of identical size by rename within the same
-    /// second still changes the fingerprint (this is exactly how `phylode allow` writes).
-    /// Should not change: an untouched file keeps its fingerprint.
-    #[test]
-    fn a_same_second_same_size_replacement_is_still_detected() {
-        let dir = std::env::temp_dir().join(format!("phylode-sig-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let allow = dir.join("allow.txt");
-        std::fs::write(&allow, "aaaa.com\n").unwrap();
-        let before = fingerprint([allow.as_path()]);
-        assert_eq!(before, fingerprint([allow.as_path()]));
-
-        let staged = dir.join("allow.txt.tmp");
-        std::fs::write(&staged, "bbbb.com\n").unwrap();
-        std::fs::rename(&staged, &allow).unwrap();
-        assert_ne!(before, fingerprint([allow.as_path()]));
-
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
 }

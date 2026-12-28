@@ -69,3 +69,38 @@ pub mod policy;
 pub mod report;
 pub mod upgrade;
 pub mod upstream;
+
+/// Renders a count with its noun, using the singular form when the count is 1.
+///
+/// Both forms are passed explicitly rather than derived: English plurals are irregular
+/// (entry/entries, not entrys), and guessing produces exactly the kind of wrong output this
+/// function exists to prevent.
+///
+/// What breaks if you change it: these lines are the first thing a user sees. "1 upstreams" is
+/// the kind of detail that makes a program look machine-generated.
+pub fn plural(n: usize, singular: &str, plural: &str) -> String {
+    if n == 1 {
+        format!("{n} {singular}")
+    } else {
+        format!("{n} {plural}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Should change: a count of 1 uses the singular form.
+    /// Should not change: any other count uses the plural given, including irregular ones.
+    #[test]
+    fn counts_of_one_read_as_singular() {
+        assert_eq!(plural(1, "upstream", "upstreams"), "1 upstream");
+        assert_eq!(plural(0, "upstream", "upstreams"), "0 upstreams");
+        assert_eq!(plural(2, "upstream", "upstreams"), "2 upstreams");
+        assert_eq!(
+            plural(3, "entry", "entries"),
+            "3 entries",
+            "irregular plurals must come from the caller, not from appending an s"
+        );
+    }
+}

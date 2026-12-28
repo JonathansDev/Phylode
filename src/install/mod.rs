@@ -19,6 +19,7 @@ use crate::config::Config;
 use crate::dns::self_probe;
 use crate::health::PROBE_NAME;
 use crate::journal;
+use crate::policy;
 use crate::report::archive;
 use crate::upgrade::Version;
 use crate::upgrade::state::{self, Change, Fault, Installed, Source};
@@ -93,10 +94,6 @@ const STOPPED_AFTER_MISSES: u32 = 3;
 /// 20 seconds to exit after SIGTERM (`ExitTimeOut`), so this allows for that.
 const BOOTOUT_WAIT: Duration = Duration::from_secs(25);
 
-/// The line the service writes to its log once the blocklist is in memory. `install` watches
-/// for it. What breaks if you change it: the service prints this constant, so the two stay in
-/// step; a log line written some other way would never be seen.
-pub const BLOCKLIST_LOADED: &str = "Blocklist loaded";
 /// The service's error log, as set by `StandardErrorPath` in the gatekeeper plist.
 pub const SERVICE_LOG: &str = "/var/log/phylode/stderr.log";
 
@@ -470,7 +467,7 @@ fn watch_service(config: &Config, log_start: u64, watch: Watch) -> Result<bool, 
     if !answers_within(config, ANSWER_WAIT) {
         return Err(Fault::NotAnswering);
     }
-    let loaded_now = || logged_since(log_start, BLOCKLIST_LOADED);
+    let loaded_now = || logged_since(log_start, policy::lists::BLOCKLIST_LOADED);
     if watch == Watch::FirstInstall {
         return Ok(wait_for(LOAD_WAIT, loaded_now));
     }

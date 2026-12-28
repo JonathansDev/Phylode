@@ -12,10 +12,10 @@ use std::time::Duration;
 
 use phylode::config::Config;
 use phylode::journal::{self, LocalZone, OlderDetail};
-use phylode::policy::{Allowlist, Blocklist, held_entries, held_path};
+use phylode::policy::{Allowlist, Lists, held_entries, held_path};
 use phylode::upgrade::{self, state};
 use phylode::{build, cli, diagnostics, install, report};
-use phylode::{log_line, out, out_line};
+use phylode::{log_line, out, out_line, plural};
 
 mod service;
 
@@ -391,9 +391,9 @@ fn status(config_path: &Path) -> ExitCode {
         }
     }
     // Load them the way the service does, so the number matches what the service sees.
-    let blocklist = Blocklist::new();
-    let optional: Vec<&Path> = config.user_blocklist().into_iter().collect();
-    let load = blocklist.load_all(config.blocklists(), &optional);
+    let lists = Lists::new(&config);
+    let blocklist = lists.blocklist();
+    let load = lists.load_blocklist();
     for restored in &load.restored {
         out_line!(
             "  Warning: {restored}. The service keeps any list it loaded before; if it \
@@ -426,18 +426,13 @@ fn status(config_path: &Path) -> ExitCode {
         ),
         None => out_line!("Your own blocklist: no user_blocklist set in the configuration"),
     }
-    match config.allowlist() {
-        Some(path) => {
-            let allowlist = Allowlist::new();
-            match allowlist.load_from_file(path) {
-                Ok(_) => out_line!(
-                    "Your own allowlist: {} ({})",
-                    path.display(),
-                    plural(allowlist.user_len(), "entry", "entries")
-                ),
-                Err(error) => out_line!("Your own allowlist: not loaded ({error})"),
-            }
-        }
+    match config.allowlist().zip(lists.load_allowlist()) {
+        Some((path, Ok(entries))) => out_line!(
+            "Your own allowlist: {} ({})",
+            path.display(),
+            plural(entries, "entry", "entries")
+        ),
+        Some((_, Err(error))) => out_line!("Your own allowlist: not loaded ({error})"),
         None => out_line!("Your own allowlist: no allowlist set in the configuration"),
     }
     out_line!(
@@ -525,22 +520,6 @@ fn days_after(day: &str, days: u32) -> String {
         )
 }
 
-/// Renders a count with its noun, using the singular form when the count is 1.
-///
-/// Both forms are passed explicitly rather than derived: English plurals are irregular
-/// (entry/entries, not entrys), and guessing produces exactly the kind of wrong output this
-/// function exists to prevent.
-///
-/// What breaks if you change it: these lines are the first thing a user sees. "1 upstreams" is
-/// the kind of detail that makes a program look machine-generated.
-fn plural(n: usize, singular: &str, plural: &str) -> String {
-    if n == 1 {
-        format!("{n} {singular}")
-    } else {
-        format!("{n} {plural}")
-    }
-}
-
 fn exists_mark(path: &Path) -> &'static str {
     if path.exists() {
         ""
@@ -617,12 +596,7 @@ fn feedback(config_path: &Path) -> ExitCode {
 
     if let Ok(config) = config.as_ref() {
         facts.answering = install::answers_within(config, Duration::ZERO);
-        let blocklist = Blocklist::new();
-        let optional: Vec<&Path> = config.user_blocklist().into_iter().collect();
-        facts.blocklist_domains = blocklist
-            .load_all(config.blocklists(), &optional)
-            .outcome
-            .ok();
+        facts.blocklist_domains = Lists::new(config).load_blocklist().outcome.ok();
         facts.blocklist_ages = config.blocklists().iter().map(|p| age_in_days(p)).collect();
         let count = |path: Option<&Path>| path.map_or(Some(0), |p| cli::entry_count(p).ok());
         facts.allowlist_entries = count(config.allowlist());
@@ -739,20 +713,6 @@ mod tests {
         assert_eq!(
             version_line(Some(state::Installed::new(older, state::Source::Built))),
             format!("Version: {own} (the installed copy is 0.0.1, built from source)")
-        );
-    }
-
-    /// Should change: a count of 1 uses the singular form.
-    /// Should not change: any other count uses the plural given, including irregular ones.
-    #[test]
-    fn counts_of_one_read_as_singular() {
-        assert_eq!(plural(1, "upstream", "upstreams"), "1 upstream");
-        assert_eq!(plural(0, "upstream", "upstreams"), "0 upstreams");
-        assert_eq!(plural(2, "upstream", "upstreams"), "2 upstreams");
-        assert_eq!(
-            plural(3, "entry", "entries"),
-            "3 entries",
-            "irregular plurals must come from the caller, not from appending an s"
         );
     }
 }
