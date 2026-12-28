@@ -26,8 +26,10 @@ CONSTANTS
     Upstreams,     \* the configured upstreams, 1..N in configuration order
     Queries,       \* queries that can be resolving at the same time
     SkipDemoted,   \* TRUE: order() leaves demoted upstreams out (the broken order P1 guards)
-    Reprobe        \* "asks": reprobe_demoted as written; "off": no background probe;
+    Reprobe,       \* "asks": reprobe_demoted as written; "off": no background probe;
                    \* "resets": a demoted upstream is restored without asking it
+    AskBeforeRecovery  \* TRUE: reprobe() as written; FALSE: the end of an outage is recorded
+                       \* from the counts alone (the broken order P4 guards)
 
 DemoteAfterFailures == 2   \* DEMOTE_AFTER_FAILURES
 N == Cardinality(Upstreams)
@@ -36,6 +38,7 @@ Increment(count) == IF count + 1 > DemoteAfterFailures THEN DemoteAfterFailures 
 
 VARIABLES
     up,         \* whether each upstream answers right now (the outside world)
+    silent,     \* whether every upstream has been down since the background task last woke
     failures,   \* Member::consecutive_failures
     qpc,        \* each query's place in resolve(): "idle", "order", "ask", "reply", "probe",
                 \* "probeReply", "answered" or "allDown"
@@ -45,19 +48,22 @@ VARIABLES
     next,       \* order(): the member being loaded; resolve_once: the position in `route`
     heard,      \* the answer on its way back to the query: TRUE when the upstream answered
     stayedUp,   \* upstreams that have answered every moment since the query started
-    rpc,        \* spawn_reprobe's place: "sleep", "load", "probe", "store", "check", "notify"
+    rpc,        \* spawn_reprobe's place: "sleep", "load", "probe", "store", "check",
+                \* "confirm", "confirmProbe", "confirmReply" or "notify"
     member,     \* the member the probe loop is on
     rheard,     \* the liveness answer on its way back to the probe loop
-    down,       \* all_demoted() as computed so far, then its result
+    down,       \* what reprobe() returns, once it is known
     wasDown,    \* `was_down` in spawn_reprobe
     recorded    \* the last event written to the journal: "none", "down" or "up"
 
 queryVars == <<qpc, healthy, demoted, route, next, heard, stayedUp>>
 probeVars == <<rpc, member, rheard, down, wasDown, recorded>>
-vars == <<up, failures, queryVars, probeVars>>
+outside == <<up, silent>>
+vars == <<outside, failures, queryVars, probeVars>>
 
 Init ==
     /\ up \in [Upstreams -> BOOLEAN]
+    /\ silent = FALSE
     /\ failures = [m \in Upstreams |-> 0]
     /\ qpc = [q \in Queries |-> "idle"]
     /\ healthy = [q \in Queries |-> <<>>]
@@ -80,11 +86,12 @@ GoDown(m) ==
     /\ up[m]
     /\ up' = [up EXCEPT ![m] = FALSE]
     /\ stayedUp' = [q \in Queries |-> stayedUp[q] \ {m}]
-    /\ UNCHANGED <<failures, qpc, healthy, demoted, route, next, heard, probeVars>>
+    /\ UNCHANGED <<silent, failures, qpc, healthy, demoted, route, next, heard, probeVars>>
 
 ComeBack(m) ==
     /\ ~up[m]
     /\ up' = [up EXCEPT ![m] = TRUE]
+    /\ silent' = FALSE
     /\ UNCHANGED <<failures, queryVars, probeVars>>
 
 -----------------------------------------------------------------------------
@@ -100,7 +107,7 @@ Start(q) ==
     /\ demoted' = [demoted EXCEPT ![q] = <<>>]
     /\ next' = [next EXCEPT ![q] = 1]
     /\ stayedUp' = [stayedUp EXCEPT ![q] = {m \in Upstreams: up[m]}]
-    /\ UNCHANGED <<up, failures, route, heard, probeVars>>
+    /\ UNCHANGED <<outside, failures, route, heard, probeVars>>
 
 (* order(): one consecutive_failures.load per member, in configuration order. After the     *)
 (* last one the route is fixed: healthy first, then demoted.                                 *)
@@ -120,7 +127,7 @@ OrderLoad(q) ==
                  /\ demoted' = [demoted EXCEPT ![q] = <<>>]
                  /\ next' = [next EXCEPT ![q] = 1]
                  /\ SetQuery(q, IF r = <<>> THEN "allDown" ELSE "ask")
-    /\ UNCHANGED <<up, failures, heard, stayedUp, probeVars>>
+    /\ UNCHANGED <<outside, failures, heard, stayedUp, probeVars>>
 
 At(q) == route[q][next[q]]
 
@@ -131,7 +138,7 @@ Ask(q) ==
     /\ heard' \in {[heard EXCEPT ![q] = FALSE]} \cup
                   (IF up[At(q)] THEN {[heard EXCEPT ![q] = TRUE]} ELSE {})
     /\ SetQuery(q, "reply")
-    /\ UNCHANGED <<up, failures, healthy, demoted, route, next, stayedUp, probeVars>>
+    /\ UNCHANGED <<outside, failures, healthy, demoted, route, next, stayedUp, probeVars>>
 
 (* The answer arrives: an answer stores 0 and is returned; otherwise ask whether the upstream *)
 (* is alive.                                                                                  *)
@@ -143,14 +150,14 @@ Reply(q) ==
          ELSE /\ SetQuery(q, "probe")
               /\ UNCHANGED failures
     /\ heard' = [heard EXCEPT ![q] = FALSE]
-    /\ UNCHANGED <<up, healthy, demoted, route, next, stayedUp, probeVars>>
+    /\ UNCHANGED <<outside, healthy, demoted, route, next, stayedUp, probeVars>>
 
 (* member.alive(): the upstream handles Query::liveness, which it answers whenever it is up.  *)
 Probe(q) ==
     /\ qpc[q] = "probe"
     /\ heard' = [heard EXCEPT ![q] = up[At(q)]]
     /\ SetQuery(q, "probeReply")
-    /\ UNCHANGED <<up, failures, healthy, demoted, route, next, stayedUp, probeVars>>
+    /\ UNCHANGED <<outside, failures, healthy, demoted, route, next, stayedUp, probeVars>>
 
 (* The liveness answer arrives: alive stores 0 and returns SERVFAIL as an answer; not alive  *)
 (* does fetch_add(1) and moves to the next upstream, or returns AllDown after the last.       *)
@@ -165,7 +172,7 @@ ProbeReply(q) ==
                    THEN SetQuery(q, "allDown") /\ UNCHANGED next
                    ELSE SetQuery(q, "ask") /\ next' = [next EXCEPT ![q] = @ + 1]
     /\ heard' = [heard EXCEPT ![q] = FALSE]
-    /\ UNCHANGED <<up, healthy, demoted, route, stayedUp, probeVars>>
+    /\ UNCHANGED <<outside, healthy, demoted, route, stayedUp, probeVars>>
 
 (* The outcome goes back to the gatekeeper and the query ends; what it held is dropped.     *)
 Finish(q) ==
@@ -175,13 +182,14 @@ Finish(q) ==
     /\ next' = [next EXCEPT ![q] = 1]
     /\ heard' = [heard EXCEPT ![q] = FALSE]
     /\ stayedUp' = [stayedUp EXCEPT ![q] = {}]
-    /\ UNCHANGED <<up, failures, healthy, demoted, probeVars>>
+    /\ UNCHANGED <<outside, failures, healthy, demoted, probeVars>>
 
 QueryStep(q) == Start(q) \/ OrderLoad(q) \/ Ask(q) \/ Reply(q) \/ Probe(q) \/ ProbeReply(q)
                 \/ Finish(q)
 
 -----------------------------------------------------------------------------
-(* The background task: spawn_reprobe's loop, reprobe_demoted, all_demoted and on_change.    *)
+(* The background task: spawn_reprobe's loop, reprobe (reprobe_demoted, all_demoted and       *)
+(* any_answers) and on_change.                                                                *)
 
 (* Past `member` in the probe loop: the next member, or all_demoted() once every one is done. *)
 AfterMember ==
@@ -193,6 +201,7 @@ Wake ==
     /\ rpc = "sleep"
     /\ rpc' = IF Reprobe = "off" THEN "check" ELSE "load"
     /\ member' = 1
+    /\ silent' = (\A m \in Upstreams: ~up[m])
     /\ UNCHANGED <<up, failures, queryVars, rheard, down, wasDown, recorded>>
 
 (* reprobe_demoted: consecutive_failures.load; a healthy member is skipped. *)
@@ -205,14 +214,14 @@ Load ==
                 /\ AfterMember
            ELSE /\ rpc' = "probe"
                 /\ UNCHANGED <<failures, member>>
-    /\ UNCHANGED <<up, queryVars, rheard, down, wasDown, recorded>>
+    /\ UNCHANGED <<outside, queryVars, rheard, down, wasDown, recorded>>
 
 (* member.alive(): the upstream handles Query::liveness. *)
 ProbeDemoted ==
     /\ rpc = "probe"
     /\ rheard' = up[member]
     /\ rpc' = "store"
-    /\ UNCHANGED <<up, failures, queryVars, member, down, wasDown, recorded>>
+    /\ UNCHANGED <<outside, failures, queryVars, member, down, wasDown, recorded>>
 
 (* The liveness answer arrives: alive stores 0; still down leaves the count alone. *)
 Restore ==
@@ -220,17 +229,48 @@ Restore ==
     /\ failures' = IF rheard THEN [failures EXCEPT ![member] = 0] ELSE failures
     /\ rheard' = FALSE
     /\ AfterMember
-    /\ UNCHANGED <<up, queryVars, down, wasDown, recorded>>
+    /\ UNCHANGED <<outside, queryVars, down, wasDown, recorded>>
 
-(* all_demoted(): one load per member, stopping at the first that is not demoted. *)
+(* all_demoted(): one load per member, stopping at the first that is not demoted. That ends   *)
+(* the round, unless an outage was recorded: then its end has to be confirmed first.           *)
 Check ==
     /\ rpc = "check"
     /\ IF ~Demoted(failures[member])
-         THEN /\ down' = FALSE /\ rpc' = "notify" /\ member' = 1
+         THEN /\ down' = FALSE /\ member' = 1
+              /\ rpc' = IF AskBeforeRecovery /\ wasDown THEN "confirm" ELSE "notify"
          ELSE IF member = N
            THEN /\ down' = TRUE /\ rpc' = "notify" /\ member' = 1
            ELSE /\ member' = member + 1 /\ UNCHANGED <<rpc, down>>
-    /\ UNCHANGED <<up, failures, queryVars, rheard, wasDown, recorded>>
+    /\ UNCHANGED <<outside, failures, queryVars, rheard, wasDown, recorded>>
+
+(* Past `member` in any_answers: the next member, or still down once none has answered.       *)
+AfterSilentMember ==
+    IF member < N THEN /\ member' = member + 1 /\ rpc' = "confirm" /\ UNCHANGED down
+                  ELSE /\ member' = 1 /\ rpc' = "notify" /\ down' = TRUE
+
+(* any_answers(): consecutive_failures.load; a demoted member is skipped. *)
+Confirm ==
+    /\ rpc = "confirm"
+    /\ IF Demoted(failures[member])
+         THEN AfterSilentMember
+         ELSE rpc' = "confirmProbe" /\ UNCHANGED <<member, down>>
+    /\ UNCHANGED <<outside, failures, queryVars, rheard, wasDown, recorded>>
+
+(* member.alive(): the upstream handles Query::liveness. *)
+ConfirmProbe ==
+    /\ rpc = "confirmProbe"
+    /\ rheard' = up[member]
+    /\ rpc' = "confirmReply"
+    /\ UNCHANGED <<outside, failures, queryVars, member, down, wasDown, recorded>>
+
+(* The liveness answer arrives: the first one ends the outage and no other member is asked.   *)
+ConfirmReply ==
+    /\ rpc = "confirmReply"
+    /\ IF rheard
+         THEN /\ down' = FALSE /\ rpc' = "notify" /\ member' = 1
+         ELSE AfterSilentMember
+    /\ rheard' = FALSE
+    /\ UNCHANGED <<outside, failures, queryVars, wasDown, recorded>>
 
 (* `if down != was_down { was_down = down; on_change(down) }`, then back to sleep. on_change *)
 (* writes UpstreamsDown or UpstreamsRecovered to the journal.                                 *)
@@ -242,9 +282,11 @@ Notify ==
          ELSE UNCHANGED <<wasDown, recorded>>
     /\ rpc' = "sleep"
     /\ down' = FALSE
+    /\ silent' = FALSE
     /\ UNCHANGED <<up, failures, queryVars, member, rheard>>
 
-ProbeStep == Wake \/ Load \/ ProbeDemoted \/ Restore \/ Check \/ Notify
+ProbeStep == Wake \/ Load \/ ProbeDemoted \/ Restore \/ Check
+             \/ Confirm \/ ConfirmProbe \/ ConfirmReply \/ Notify
 
 -----------------------------------------------------------------------------
 
@@ -262,6 +304,7 @@ Spec == Init /\ [][Next]_vars /\ (\A q \in Queries: WF_vars(QueryStep(q))) /\ WF
 TypeOK ==
     /\ failures \in [Upstreams -> 0..DemoteAfterFailures]
     /\ recorded \in {"none", "down", "up"}
+    /\ silent \in BOOLEAN
 
 (* 1. While one upstream keeps working, a query is answered: however the shared counts move, *)
 (*    AllDown only comes back when every upstream went down while the query ran.             *)
@@ -277,4 +320,9 @@ RepairedUpstreamComesBack ==
 (*    recorded as UpstreamsRecovered.                                                         *)
 OutageIsRecorded == <>[](\A m \in Upstreams: ~up[m]) => <>[](recorded = "down")
 RecoveryIsRecorded == \A m \in Upstreams: <>[]up[m] => <>[](recorded /= "down")
+
+(* 4. One outage is recorded once: its end is not recorded in a round of the background task  *)
+(*    during which every upstream was down from beginning to end.                             *)
+NoRecoveryDuringAnOutage ==
+    [][~(recorded = "down" /\ recorded' = "up" /\ silent)]_vars
 =============================================================================

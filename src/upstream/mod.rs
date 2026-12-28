@@ -241,6 +241,30 @@ impl<T: Transport> Conductor<T> {
             })
     }
 
+    /// One round of the background task: reprobes the demoted upstreams, then says whether every
+    /// upstream is down, given whether the last round said so.
+    ///
+    /// What breaks if you change it: an answer an upstream sent before it went down can arrive
+    /// late and clear its failures, so a cleared count alone does not end an outage; without
+    /// asking, the weekly summary splits one outage in two.
+    async fn reprobe(&self, was_down: bool) -> bool {
+        self.reprobe_demoted().await;
+        self.all_demoted() || (was_down && !self.any_answers().await)
+    }
+
+    /// Whether an upstream that is not demoted answers [`Query::liveness`] now. One that does
+    /// not keeps its count: only the queries of devices demote.
+    async fn any_answers(&self) -> bool {
+        for member in &self.members {
+            if member.consecutive_failures.load(Ordering::Relaxed) < DEMOTE_AFTER_FAILURES
+                && member.alive().await
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Healthy upstreams first; everything else keeps its configured order.
     fn order(&self) -> Vec<usize> {
         let mut healthy = Vec::with_capacity(self.members.len());
@@ -260,14 +284,15 @@ impl<T: Transport> Conductor<T> {
 /// How often demoted upstreams are reprobed.
 ///
 /// Ours: Apple, Anthropic and Cloudflare publish no figure. Half a second brings a repaired
-/// upstream back before a device's own retry. Only demoted servers are probed, so this loop
-/// sends nothing at all while everything is healthy.
+/// upstream back before a device's own retry. Only demoted servers are probed, and any other
+/// only to confirm that an outage is over, so this loop sends nothing at all while everything
+/// is healthy.
 const REPROBE_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Reprobes demoted upstreams in the background, for the lifetime of the service.
 ///
 /// Calls `on_change` whenever the "every upstream is demoted" state flips (`true` = just went
-/// down, `false` = just recovered).
+/// down, `false` = an upstream has just answered again).
 /// What breaks if you change it: without the notification, the weekly summary can never show
 /// "there was a window where only the cache was holding".
 pub fn spawn_reprobe(conductor: Arc<Conductor>, on_change: impl Fn(bool) + Send + 'static) {
@@ -275,8 +300,7 @@ pub fn spawn_reprobe(conductor: Arc<Conductor>, on_change: impl Fn(bool) + Send 
         let mut was_down = false;
         loop {
             tokio::time::sleep(REPROBE_INTERVAL).await;
-            conductor.reprobe_demoted().await;
-            let down = conductor.all_demoted();
+            let down = conductor.reprobe(was_down).await;
             if down != was_down {
                 was_down = down;
                 on_change(down);
@@ -288,6 +312,8 @@ pub fn spawn_reprobe(conductor: Arc<Conductor>, on_change: impl Fn(bool) + Send 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
+
     use crate::config::Config;
     use crate::dns::{Name, RecordType, Settled};
 
@@ -405,6 +431,40 @@ mod tests {
             c.reprobe_demoted().await;
             assert_eq!(c.order(), vec![1, 0], "a reprobe does not restore it");
         }
+    }
+
+    /// Should change: the one outage is recorded once, although an answer an upstream sent
+    /// before it went down arrives late and clears that upstream's failures.
+    /// Should not change: the end is recorded as soon as an upstream answers again, whether
+    /// the background task or a device's query finds it first.
+    #[tokio::test]
+    async fn an_answer_from_before_the_outage_is_not_a_recovery() {
+        static UP: AtomicBool = AtomicBool::new(false);
+        let mut only = pool(|_| {
+            if UP.load(Ordering::Relaxed) {
+                answered()
+            } else {
+                timed_out()
+            }
+        });
+        only.members.truncate(1);
+        let failures = |count| {
+            only.members[0]
+                .consecutive_failures
+                .store(count, Ordering::Relaxed);
+        };
+        failures(DEMOTE_AFTER_FAILURES);
+        assert!(only.reprobe(false).await, "the outage should be recorded");
+
+        // What `resolve_once` does when the late answer arrives.
+        failures(0);
+        assert!(
+            only.reprobe(true).await,
+            "every upstream is still down, so nothing has recovered"
+        );
+
+        UP.store(true, Ordering::Relaxed);
+        assert!(!only.reprobe(true).await, "an upstream answers again");
     }
 
     fn conductor(text: &str) -> Conductor {

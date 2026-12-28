@@ -73,7 +73,7 @@ jobs:
         working-directory: verification
         run: |
           status=0
-          for broken in SkipDemoted NoReprobe ResetWithoutAsking; do
+          for broken in SkipDemoted NoReprobe ResetWithoutAsking RecordWithoutAsking; do
             if java -cp "$RUNNER_TEMP/tla2tools.jar" tlc2.TLC -workers auto \
               -config "UpstreamSwitch$broken.cfg" UpstreamSwitch.tla > "$RUNNER_TEMP/$broken.txt"; then
               cat "$RUNNER_TEMP/$broken.txt"
