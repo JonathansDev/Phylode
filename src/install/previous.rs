@@ -12,8 +12,9 @@ use std::path::{Path, PathBuf};
 use super::{
     BINARY_PATH, GATEKEEPER_PLIST_PATH, InstallError, LEGACY_UPDATE_SCRIPT_PATH, NEWSYSLOG_PATH,
     UPDATE_PLIST_PATH, UPGRADE_PLIST_PATH, clear_unless, io_error, make_dir, remove_if_present,
-    set_owner_and_mode, staged_path,
+    set_owner_and_mode,
 };
+use crate::replace::{Owner, replace_file};
 use crate::upgrade::state::PREVIOUS_DIR;
 
 /// Everything `install` replaces that decides what runs. Each name is distinct, so the copies
@@ -65,14 +66,10 @@ impl Previous {
             let target = Path::new(path);
             match self.existed.iter().find(|(kept, _)| *kept == path) {
                 Some(&(_, mode)) => {
-                    // Beside the target and renamed over it, as install writes: the program
-                    // being replaced may still be running.
-                    let staged = staged_path(target);
-                    remove_if_present(&staged)?;
-                    fs::copy(copy_path(path), &staged)
-                        .map_err(|source| io_error(&staged, source))?;
-                    set_owner_and_mode(&staged, mode, 0, 0)?;
-                    fs::rename(&staged, target).map_err(|source| io_error(target, source))?;
+                    let kept = copy_path(path);
+                    let copy = fs::File::open(&kept).map_err(|source| io_error(&kept, source))?;
+                    replace_file(target, copy, mode, Owner::ROOT)
+                        .map_err(|source| io_error(target, source))?;
                 }
                 None => remove_if_present(target)?,
             }

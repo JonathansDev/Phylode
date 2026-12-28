@@ -12,13 +12,12 @@
 //! file name or extension, check that the expiry pass
 //! (`journal::writer::remove_files_before`) will not start deleting them as journal files.
 
-use std::fs::OpenOptions;
-use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
 use super::Summary;
 use crate::journal::{self, DIR_MODE, FILE_MODE, LocalZone};
+use crate::replace::{Owner, replace_file};
 
 /// Name of the subdirectory under the journal directory that holds weekly archives.
 pub const ARCHIVE_DIR: &str = "weekly";
@@ -67,18 +66,8 @@ pub fn archive_due(
     let text = Summary::gather(journal_dir, &week)
         .with_upgrades(&crate::upgrade::state::history_text())
         .render_archive();
-    // Write to a staging file and rename: a crash mid-write leaves no half-written
-    // archive, so "the file exists" means "this week was archived successfully".
-    let staged = dir.join(format!(".{first}_{last}.tmp"));
-    let mut file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .mode(FILE_MODE)
-        .open(&staged)?;
-    file.write_all(text.as_bytes())?;
-    file.sync_all()?;
-    std::fs::rename(&staged, &path)?;
+    // Replaced whole, so "the file exists" means "this week was archived successfully".
+    replace_file(&path, text.as_bytes(), FILE_MODE, Owner::Writer)?;
     Ok(Some(path))
 }
 

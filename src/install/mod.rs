@@ -20,6 +20,7 @@ use crate::dns::self_probe;
 use crate::health::PROBE_NAME;
 use crate::journal;
 use crate::policy;
+use crate::replace::{self, Owner, replace_file, staged_path};
 use crate::report::archive;
 use crate::upgrade::Version;
 use crate::upgrade::state::{self, Change, Fault, Installed, Source};
@@ -325,13 +326,18 @@ fn install_from(origin: Origin, before: Option<Installed>) -> Result<(), Install
     step(&format!("Preparing the journal directory {LOG_DIR}"));
     prepare_log_dir(service_uid, admin_gid)?;
     // macOS newsyslog keeps the service logs from growing without end.
-    write_file(Path::new(NEWSYSLOG_PATH), NEWSYSLOG_CONFIG, 0o644, 0, 0)?;
+    write_file(
+        Path::new(NEWSYSLOG_PATH),
+        NEWSYSLOG_CONFIG,
+        0o644,
+        Owner::ROOT,
+    )?;
 
     if Path::new(CONFIG_PATH).exists() {
         step(&format!("Keeping the existing configuration {CONFIG_PATH}"));
     } else {
         step(&format!("Writing the default configuration {CONFIG_PATH}"));
-        write_file(Path::new(CONFIG_PATH), DEFAULT_CONFIG, 0o644, 0, 0)?;
+        write_file(Path::new(CONFIG_PATH), DEFAULT_CONFIG, 0o644, Owner::ROOT)?;
     }
 
     step("Preparing the list directories");
@@ -341,7 +347,12 @@ fn install_from(origin: Origin, before: Option<Installed>) -> Result<(), Install
     make_dir(Path::new(LISTS_DIR), 0o755, service_uid, service_gid)?;
 
     step("Installing the daily list update and downloading the lists now");
-    write_file(Path::new(UPDATE_PLIST_PATH), UPDATE_PLIST, 0o644, 0, 0)?;
+    write_file(
+        Path::new(UPDATE_PLIST_PATH),
+        UPDATE_PLIST,
+        0o644,
+        Owner::ROOT,
+    )?;
     reload(UPDATE_LABEL, UPDATE_PLIST_PATH)?;
     // Only once launchd runs the new job: a run of the old one still reads the script.
     remove_if_present(Path::new(LEGACY_UPDATE_SCRIPT_PATH))?;
@@ -375,8 +386,7 @@ fn install_from(origin: Origin, before: Option<Installed>) -> Result<(), Install
             Path::new(GATEKEEPER_PLIST_PATH),
             GATEKEEPER_PLIST,
             0o644,
-            0,
-            0,
+            Owner::ROOT,
         )?;
         reload(GATEKEEPER_LABEL, GATEKEEPER_PLIST_PATH)?;
     }
@@ -410,8 +420,7 @@ fn install_from(origin: Origin, before: Option<Installed>) -> Result<(), Install
         Path::new(state::INSTALLED_PATH),
         &Installed::new(version, source).wire(),
         0o644,
-        0,
-        0,
+        Owner::ROOT,
     )?;
 
     match source {
@@ -422,7 +431,12 @@ fn install_from(origin: Origin, before: Option<Installed>) -> Result<(), Install
             // to stop the helper when nothing about it changed.
             let changed =
                 !is_loaded(UPGRADE_LABEL) || plist_differs(UPGRADE_PLIST_PATH, UPGRADE_PLIST);
-            write_file(Path::new(UPGRADE_PLIST_PATH), UPGRADE_PLIST, 0o644, 0, 0)?;
+            write_file(
+                Path::new(UPGRADE_PLIST_PATH),
+                UPGRADE_PLIST,
+                0o644,
+                Owner::ROOT,
+            )?;
             if changed {
                 reload(UPGRADE_LABEL, UPGRADE_PLIST_PATH)?;
             }
@@ -631,7 +645,7 @@ pub fn uninstall() -> Result<Vec<String>, InstallError> {
         remove_if_present(Path::new(path))?;
         remove_if_present(&staged_path(Path::new(path)))?;
     }
-    // Left behind only by an install that stopped between copying and renaming.
+    // Left behind only by an install of 1.0 that stopped between copying and renaming.
     remove_if_present(&Path::new(BINARY_PATH).with_extension("new"))?;
     clear_unless(Path::new(state::STATE_DIR), |_| false)?;
     Ok(restored)
@@ -705,13 +719,11 @@ fn install_binary() -> Result<(), InstallError> {
     if fs::canonicalize(&current).ok() == fs::canonicalize(target).ok() {
         return set_owner_and_mode(target, 0o755, 0, 0);
     }
-    let staged = target.with_extension("new");
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent).map_err(|source| io_error(parent, source))?;
     }
-    fs::copy(&current, &staged).map_err(|source| io_error(&staged, source))?;
-    set_owner_and_mode(&staged, 0o755, 0, 0)?;
-    fs::rename(&staged, target).map_err(|source| io_error(target, source))
+    let program = fs::File::open(&current).map_err(|source| io_error(&current, source))?;
+    replace_file(target, program, 0o755, Owner::ROOT).map_err(|source| io_error(target, source))
 }
 
 /// Registers the installed binary with the macOS application firewall as allowed to accept
@@ -728,35 +740,11 @@ fn allow_through_firewall() -> Result<(), InstallError> {
     Ok(())
 }
 
-fn write_file(
-    path: &Path,
-    contents: &str,
-    mode: u32,
-    uid: u32,
-    gid: u32,
-) -> Result<(), InstallError> {
+fn write_file(path: &Path, contents: &str, mode: u32, owner: Owner) -> Result<(), InstallError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|source| io_error(parent, source))?;
     }
-    // Written beside the target and renamed over it, owner and mode already set. What breaks
-    // if you change it: rewritten in place, a list update already running reads the new
-    // script from where it had got to in the old one (bash reads as it goes), and launchd or
-    // a reader can see a half-written file.
-    let staged = staged_path(path);
-    remove_if_present(&staged)?;
-    fs::write(&staged, contents).map_err(|source| io_error(&staged, source))?;
-    set_owner_and_mode(&staged, mode, uid, gid)?;
-    fs::rename(&staged, path).map_err(|source| io_error(path, source))
-}
-
-/// Where a file is written before it replaces `path`: the same folder, so the rename is
-/// atomic.
-fn staged_path(path: &Path) -> PathBuf {
-    let name = path.file_name().map_or_else(
-        || "phylode".into(),
-        |name| name.to_string_lossy().into_owned(),
-    );
-    path.with_file_name(format!("{name}.phylode-new"))
+    replace_file(path, contents.as_bytes(), mode, owner).map_err(|source| io_error(path, source))
 }
 
 /// Makes [`LOG_DIR`] root's, then gives the service account only its logs and the journal
@@ -823,10 +811,7 @@ fn set_owner_and_mode(path: &Path, mode: u32, uid: u32, gid: u32) -> Result<(), 
 }
 
 fn remove_if_present(path: &Path) -> Result<(), InstallError> {
-    match fs::remove_file(path) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(io_error(path, error)),
-        _ => Ok(()),
-    }
+    replace::remove_if_present(path).map_err(|source| io_error(path, source))
 }
 
 fn io_error(path: &Path, source: std::io::Error) -> InstallError {
@@ -950,7 +935,16 @@ mod tests {
         let mut reader = std::fs::File::open(&path).unwrap();
         let me = std::fs::metadata(&dir).unwrap();
 
-        write_file(&path, "new script\n", 0o755, me.uid(), me.gid()).unwrap();
+        write_file(
+            &path,
+            "new script\n",
+            0o755,
+            Owner::Set {
+                uid: me.uid(),
+                gid: me.gid(),
+            },
+        )
+        .unwrap();
 
         let mut seen = String::new();
         reader.read_to_string(&mut seen).unwrap();

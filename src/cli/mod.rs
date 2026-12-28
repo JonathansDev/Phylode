@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 use crate::dns::Name;
+use crate::replace::{Owner, replace_file};
 
 #[derive(Debug, Error)]
 pub enum CliError {
@@ -170,9 +171,9 @@ fn read_entries(path: &Path) -> Result<BTreeSet<String>, CliError> {
 /// Rewrites the file in full. A `BTreeSet` keeps the order stable, so the file stays
 /// readable when opened directly.
 ///
-/// What breaks if you change it: writing to a staging file and renaming avoids leaving half
-/// a list behind on a power cut — half an allowlist means sites that were allowed suddenly
-/// stop loading.
+/// What breaks if you change it: the mode is set whatever the shell's umask. A plain write takes
+/// its permissions from there, and an administrator with `umask 000` would leave a list any
+/// account on the Mac can rewrite.
 fn write_entries(path: &Path, entries: &BTreeSet<String>) -> Result<(), CliError> {
     let mut body = String::from(
         "# Maintained by phylode allow / phylode block. You can also edit it by hand.\n",
@@ -186,34 +187,8 @@ fn write_entries(path: &Path, entries: &BTreeSet<String>) -> Result<(), CliError
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|source| io_error(path, source))?;
     }
-    let temporary = path.with_extension("tmp");
-    write_list_file(&temporary, body.as_bytes()).map_err(|source| io_error(path, source))?;
-    std::fs::rename(&temporary, path).map_err(|source| io_error(path, source))
-}
-
-/// Writes a list file readable by everyone and writable only by its owner, whatever the
-/// shell's umask. It is created owner-only first, so it is never writable by others even for
-/// a moment, then opened up to reading.
-///
-/// What breaks if you change it: a plain write takes its permissions from the umask, and an
-/// administrator with `umask 000` would leave a list any account on the Mac can rewrite.
-fn write_list_file(path: &Path, body: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-
-    // A leftover staging file keeps its old permissions when opened, so start from nothing.
-    match std::fs::remove_file(path) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
-        _ => {}
-    }
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)?;
-    file.write_all(body)?;
-    file.sync_all()?;
-    file.set_permissions(std::fs::Permissions::from_mode(0o644))
+    replace_file(path, body.as_bytes(), 0o644, Owner::Writer)
+        .map_err(|source| io_error(path, source))
 }
 
 #[cfg(test)]
@@ -239,7 +214,7 @@ mod tests {
         let open_to_all = std::fs::Permissions::from_mode(0o666);
         std::fs::write(&allow_file, "").unwrap();
         std::fs::set_permissions(&allow_file, open_to_all.clone()).unwrap();
-        let staging = allow_file.with_extension("tmp");
+        let staging = crate::replace::staged_path(&allow_file);
         std::fs::write(&staging, "").unwrap();
         std::fs::set_permissions(&staging, open_to_all).unwrap();
 

@@ -15,6 +15,7 @@ use std::path::Path;
 
 use super::Version;
 use crate::journal::{self, Civil, LocalZone};
+use crate::replace::{Owner, replace_file};
 
 /// The folder itself: root's, readable by everyone so `phylode status` and the weekly summary
 /// need no sudo, writable only by root because the helper runs what it finds here as root.
@@ -401,13 +402,13 @@ fn tried_in(text: &str, version: Version, today: &str) -> bool {
 
 /// Notes that the helper is about to run an install of `version` today.
 pub fn mark_tried(version: Version) -> std::io::Result<()> {
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o644)
-        .open(TRIED_PATH)?;
-    writeln!(file, "{version}\t{}", today())
+    let record = format!("{version}\t{}\n", today());
+    replace_file(
+        Path::new(TRIED_PATH),
+        record.as_bytes(),
+        0o644,
+        Owner::Writer,
+    )
 }
 
 /// `YYYY-MM-DD` in the Mac's time zone, as the history's days are.

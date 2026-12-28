@@ -12,6 +12,7 @@ use super::{
     write_file,
 };
 use crate::config::Config;
+use crate::replace::Owner;
 
 const NETWORKSETUP: &str = "/usr/sbin/networksetup";
 
@@ -216,7 +217,7 @@ fn write_saved_dns(path: &Path, saved: &BTreeMap<String, String>) -> Result<(), 
         .iter()
         .map(|(service, servers)| format!("{service}\t{servers}\n"))
         .collect();
-    write_file(path, &text, 0o644, 0, 0)
+    write_file(path, &text, 0o644, Owner::ROOT)
 }
 
 /// The names of this Mac's network services.
