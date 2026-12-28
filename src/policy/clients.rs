@@ -63,6 +63,17 @@ impl ServedNetworks {
         }
     }
 
+    /// Waits until the lock is free, so the health check notices a thread that hung holding it.
+    pub(crate) fn pass_through_lock(&self) {
+        let _ = self.attached.known();
+        drop(self.noted.lock());
+    }
+    /// Test only: holds the lock, simulating a thread that seized it and hung.
+    #[cfg(test)]
+    pub(crate) fn hold_lock(&self) -> std::sync::MutexGuard<'_, impl Sized> {
+        self.noted.lock().unwrap()
+    }
+
     /// Whether `client` gets an answer. `first` is set the first time a given outside source
     /// is turned away, so only that one is journalled.
     ///

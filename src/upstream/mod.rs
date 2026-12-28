@@ -125,6 +125,17 @@ impl<T: Transport> Conductor<T> {
         }
     }
 
+    /// Waits until the lock is free, so the health check notices a thread that hung holding it.
+    pub(crate) fn pass_through_lock(&self) {
+        self.pending.pass_through_lock();
+    }
+    /// Test only: holds the lock on the queries in flight, simulating a thread that seized it
+    /// and hung.
+    #[cfg(test)]
+    pub(crate) fn hold_lock(&self) -> std::sync::MutexGuard<'_, impl Sized> {
+        self.pending.hold_lock()
+    }
+
     pub fn len(&self) -> usize {
         self.members.len()
     }

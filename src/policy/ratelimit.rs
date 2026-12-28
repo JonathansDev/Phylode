@@ -63,6 +63,16 @@ impl RateLimit {
         Self::default()
     }
 
+    /// Waits until the lock is free, so the health check notices a thread that hung holding it.
+    pub(crate) fn pass_through_lock(&self) {
+        drop(self.clients.lock());
+    }
+    /// Test only: holds the lock, simulating a thread that seized it and hung.
+    #[cfg(test)]
+    pub(crate) fn hold_lock(&self) -> std::sync::MutexGuard<'_, impl Sized> {
+        self.clients.lock().unwrap()
+    }
+
     /// Counts one query and reports whether to answer it. The loopback address is exempt —
     /// the gatekeeper's own health check goes through it, and limiting that makes a healthy
     /// service restart itself repeatedly.

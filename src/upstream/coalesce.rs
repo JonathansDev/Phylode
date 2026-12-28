@@ -31,6 +31,17 @@ where
     K: Eq + Hash + Clone,
     V: Clone,
 {
+    /// Waits until the lock is free, so the health check notices a thread that hung holding it.
+    pub(crate) fn pass_through_lock(&self) {
+        drop(self.running.lock());
+    }
+
+    /// Test only: holds the lock, simulating a thread that seized it and hung.
+    #[cfg(test)]
+    pub(crate) fn hold_lock(&self) -> std::sync::MutexGuard<'_, impl Sized> {
+        self.running.lock().unwrap()
+    }
+
     /// If someone is already working on `key`, waits for their result; otherwise runs `work`
     /// and notifies everyone waiting when it finishes.
     ///
