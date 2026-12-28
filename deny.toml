@@ -3,8 +3,9 @@
 # licenses check — decide whether that license is acceptable before adding it to allow.
 
 [graph]
-# Only the platforms this actually runs on; removing this pulls Windows-only crates in too.
-targets = ["aarch64-apple-darwin"]
+# Only the platforms this runs on, Intel Macs by building from source; removing this pulls
+# Windows-only crates in too.
+targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"]
 
 [advisories]
 # Known vulnerabilities and yanked versions always fail, as do unmaintained crates.
@@ -26,7 +27,7 @@ confidence-threshold = 0.93
 unused-license-exception = "allow"
 
 [licenses.private]
-# This crate declares no license of its own (publish = false), so it is not checked.
+# This crate is never published (publish = false), so its own license is not checked.
 ignore = true
 
 [bans]
