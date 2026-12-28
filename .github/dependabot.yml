@@ -7,6 +7,10 @@ updates:
     directory: /
     schedule:
       interval: monthly
+    # A release younger than a week waits, so one that turns out to be poisoned can be withdrawn
+    # first. Dependabot does not apply this to security updates.
+    cooldown:
+      default-days: 7
     # Titles follow CLAUDE.md: one of five prefixes, no scope. Dependabot adds the colon.
     commit-message:
       prefix: "Chore"
