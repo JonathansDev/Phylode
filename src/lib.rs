@@ -69,6 +69,7 @@ pub mod paths;
 pub mod policy;
 mod replace;
 pub mod report;
+pub mod status;
 pub mod upgrade;
 pub mod upstream;
 

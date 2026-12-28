@@ -25,6 +25,16 @@ impl LocalZone {
         Self(TimeZone::UTC)
     }
 
+    /// The zone macOS is set to, or UTC with a warning when it cannot be read.
+    pub fn system_or_utc() -> Self {
+        Self::system().unwrap_or_else(|error| {
+            crate::log_line!(
+                "Warning: could not read this Mac's time zone, so journal dates are in UTC: {error}"
+            );
+            Self::utc()
+        })
+    }
+
     /// The zone's IANA name, such as `Europe/London`.
     pub fn name(&self) -> &str {
         self.0.iana_name().unwrap_or("an unnamed zone")

@@ -22,7 +22,7 @@ use phylode::report;
 use phylode::upstream::{self, Conductor};
 use phylode::{log_line, plural};
 
-use crate::{load_config, local_zone};
+use crate::load_config;
 
 /// How often to check whether the list files changed on disk.
 ///
@@ -108,7 +108,7 @@ async fn run(config: Config) -> Result<(), String> {
 
     let lists = Lists::new(&config);
 
-    let zone = local_zone();
+    let zone = LocalZone::system_or_utc();
     let journal = match Journal::start(
         config.journal_dir().to_path_buf(),
         config.journal_retention_days(),
